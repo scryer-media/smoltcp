@@ -526,6 +526,9 @@ pub struct Socket<'a> {
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
+    /// How many full-sized segments may be held unacknowledged while the
+    /// delayed-ACK timer runs. One more forces the ACK out at once.
+    ack_threshold: u16,
     /// Delayed ack timer. If set, packets containing exclusively
     /// ACK or window updates (ie, no data) won't be sent until expiry.
     ack_delay_timer: AckDelayTimer,
@@ -615,6 +618,7 @@ impl<'a> Socket<'a> {
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
             ack_delay: Some(ACK_DELAY_DEFAULT),
+            ack_threshold: 1,
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
@@ -804,6 +808,25 @@ impl<'a> Socket<'a> {
     /// By default, the ACK delay is set to 10ms.
     pub fn set_ack_delay(&mut self, duration: Option<Duration>) {
         self.ack_delay = duration
+    }
+
+    /// Return the immediate-ACK threshold, in full-sized segments.
+    ///
+    /// See also the [set_ack_threshold](#method.set_ack_threshold) method.
+    pub fn ack_threshold(&self) -> u16 {
+        self.ack_threshold
+    }
+
+    /// Set how many full-sized segments of new data may be held
+    /// unacknowledged while the delayed-ACK timer runs; the segment that
+    /// takes the unacknowledged data past that many forces an ACK at once.
+    /// The ACK delay still bounds the wait, and out-of-order data is still
+    /// acknowledged at once. Has no effect when the ACK delay is `None`.
+    ///
+    /// By default, the threshold is 1: an ACK for every second full-sized
+    /// segment. 0 is taken as 1.
+    pub fn set_ack_threshold(&mut self, segments: u16) {
+        self.ack_threshold = segments.max(1)
     }
 
     /// Enable or disable Nagle's Algorithm.
@@ -2400,7 +2423,10 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.11.4/source/net/ipv4/tcp_input.c#L5747>.
     fn immediate_ack_to_transmit(&self) -> bool {
         if let Some(remote_last_ack) = self.remote_last_ack {
-            remote_last_ack + self.remote_mss < self.remote_seq_no + self.rx_buffer.len()
+            let held = self
+                .remote_mss
+                .saturating_mul(usize::from(self.ack_threshold));
+            remote_last_ack + held < self.remote_seq_no + self.rx_buffer.len()
         } else {
             false
         }
@@ -9871,5 +9897,136 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    // =========================================================================================//
+    // Tests for the immediate-ACK threshold
+    // =========================================================================================//
+
+    /// An established socket with room for 64 full segments, the default ACK
+    /// delay and an immediate-ACK threshold of `threshold` segments.
+    fn socket_ack_threshold(threshold: u16) -> TestSocket {
+        let mut s = socket_established_with_buffer_sizes(DEFAULT_MSS * 64, DEFAULT_MSS * 64);
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        s.set_ack_threshold(threshold);
+        s
+    }
+
+    /// Hand the socket the full segment that starts `index` segments into the
+    /// stream, and return the ACK number of any reply it makes at once.
+    fn send_segment(s: &mut TestSocket, time: u64, index: usize) -> Option<TcpSeqNumber> {
+        let payload = [0u8; DEFAULT_MSS];
+        let reply = send(
+            s,
+            Instant::from_millis(time),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + index * DEFAULT_MSS,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &payload,
+                ..SEND_TEMPL
+            },
+        );
+        reply.map(|repr| {
+            assert!(repr.payload.is_empty());
+            repr.ack_number.expect("a reply acknowledges")
+        })
+    }
+
+    /// The ACK number of the segment the socket dispatches at `time`, if any.
+    /// Every segment dispatched here is a bare ACK.
+    fn dispatched_ack(s: &mut TestSocket, time: u64) -> Option<TcpSeqNumber> {
+        s.cx.set_now(Instant::from_millis(time));
+        let mut ack = None;
+        let result: Result<(), ()> = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+            assert!(repr.payload.is_empty());
+            assert!(ack.is_none(), "one segment per dispatch");
+            ack = repr.ack_number;
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        ack
+    }
+
+    #[test]
+    fn test_ack_threshold_default_and_floor() {
+        let mut s = socket_established();
+        assert_eq!(s.ack_threshold(), 1);
+        s.set_ack_threshold(0);
+        assert_eq!(s.ack_threshold(), 1);
+        s.set_ack_threshold(8);
+        assert_eq!(s.ack_threshold(), 8);
+    }
+
+    /// An in-order stream of full segments is acknowledged at once on every
+    /// `threshold + 1`th segment, and on no other.
+    #[test]
+    fn test_ack_threshold_in_order_stream() {
+        for threshold in [1u16, 2, 8] {
+            let mut s = socket_ack_threshold(threshold);
+            let period = usize::from(threshold) + 1;
+            let mut acks = Vec::new();
+            for index in 0..(3 * period) {
+                assert_eq!(send_segment(&mut s, 0, index), None);
+                if let Some(ack) = dispatched_ack(&mut s, 0) {
+                    acks.push((index, ack));
+                }
+            }
+            let expected: Vec<_> = (1..=3)
+                .map(|cycle| {
+                    let segments = cycle * period;
+                    (segments - 1, REMOTE_SEQ + 1 + segments * DEFAULT_MSS)
+                })
+                .collect();
+            assert_eq!(acks, expected, "threshold {threshold}");
+        }
+    }
+
+    /// A segment past a gap and the segment that fills it are each answered at
+    /// once, whatever the threshold.
+    #[test]
+    fn test_ack_threshold_gap() {
+        for threshold in [2u16, 8] {
+            let mut s = socket_ack_threshold(threshold);
+            assert_eq!(send_segment(&mut s, 0, 0), None);
+            assert_eq!(dispatched_ack(&mut s, 0), None);
+            // Segment 1 is missing: segment 2 is out of order.
+            assert_eq!(
+                send_segment(&mut s, 0, 2),
+                Some(REMOTE_SEQ + 1 + DEFAULT_MSS),
+                "threshold {threshold}: out of order"
+            );
+            // Segment 1 fills the gap: everything up to segment 2 is acked.
+            assert_eq!(
+                send_segment(&mut s, 0, 1),
+                Some(REMOTE_SEQ + 1 + 3 * DEFAULT_MSS),
+                "threshold {threshold}: gap filled"
+            );
+            assert_eq!(dispatched_ack(&mut s, 0), None);
+        }
+    }
+
+    /// Fewer segments than the threshold allows are acknowledged when the
+    /// delayed-ACK timer runs out, not before.
+    #[test]
+    fn test_ack_threshold_bounded_by_ack_delay() {
+        for threshold in [2u16, 8] {
+            let mut s = socket_ack_threshold(threshold);
+            let held = usize::from(threshold);
+            for index in 0..held {
+                assert_eq!(send_segment(&mut s, 0, index), None);
+                assert_eq!(dispatched_ack(&mut s, 0), None);
+            }
+            assert_eq!(
+                s.socket.poll_at(&mut s.cx),
+                PollAt::Time(Instant::from_millis(0) + ACK_DELAY_DEFAULT)
+            );
+            assert_eq!(dispatched_ack(&mut s, 9), None);
+            assert_eq!(
+                dispatched_ack(&mut s, 10),
+                Some(REMOTE_SEQ + 1 + held * DEFAULT_MSS),
+                "threshold {threshold}"
+            );
+            assert_eq!(dispatched_ack(&mut s, 20), None);
+        }
     }
 }
