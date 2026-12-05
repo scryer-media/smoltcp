@@ -162,6 +162,17 @@ impl Assembler {
         !self.front().has_data()
     }
 
+    /// Return the offset just past the last octet the assembler holds: the
+    /// length of the range, from the front, that its data lies in.
+    #[cfg(feature = "socket-tcp-paged")]
+    pub fn extent(&self) -> usize {
+        self.contigs
+            .iter()
+            .take_while(|contig| contig.has_data())
+            .map(|contig| contig.total_size())
+            .sum()
+    }
+
     /// Remove a contig at the given index.
     fn remove_contig_at(&mut self, at: usize) {
         debug_assert!(self.contigs[at].has_data());

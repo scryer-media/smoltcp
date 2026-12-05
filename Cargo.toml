@@ -94,6 +94,10 @@ defmt = ["dep:defmt", "heapless/defmt"]
 # Enable Reno TCP congestion control algorithm, and it is used as a default congestion controller.
 "socket-tcp-reno" = []
 
+# TCP socket buffers are backed by pages that are allocated on first write and
+# released once they hold nothing, instead of one allocation of the full capacity.
+"socket-tcp-paged" = ["socket-tcp", "std"]
+
 "packetmeta-id" = []
 
 # Enables segmentation offload support.

@@ -11,7 +11,11 @@ use crate::phy::PacketMeta;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
-use crate::storage::{Assembler, RingBuffer};
+use crate::storage::Assembler;
+#[cfg(not(feature = "socket-tcp-paged"))]
+use crate::storage::RingBuffer;
+#[cfg(feature = "socket-tcp-paged")]
+use alloc::vec::Vec;
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
@@ -99,7 +103,52 @@ impl Display for RecvError {
 impl core::error::Error for RecvError {}
 
 /// A TCP socket ring buffer.
+#[cfg(not(feature = "socket-tcp-paged"))]
 pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
+
+/// A TCP socket ring buffer, backed by pages allocated on first write and
+/// released once they hold nothing.
+#[cfg(feature = "socket-tcp-paged")]
+pub type SocketBuffer<'a> = crate::storage::PagedRing<'a>;
+
+/// Copy the `size` octets at `offset` in `tx_buffer` into `scratch` when the
+/// slice a ring buffer would return for them crosses a page boundary, so that
+/// every segment carries the same octets as without pages. Returns whether
+/// `scratch` holds the segment.
+#[cfg(feature = "socket-tcp-paged")]
+fn stage_segment(
+    tx_buffer: &SocketBuffer<'_>,
+    scratch: &mut Vec<u8>,
+    offset: usize,
+    size: usize,
+) -> bool {
+    let run = tx_buffer.allocated_run(offset, size);
+    if tx_buffer.get_allocated(offset, run).len() == run {
+        return false;
+    }
+    scratch.clear();
+    scratch.resize(run, 0);
+    let copied = tx_buffer.copy_allocated(offset, scratch);
+    debug_assert_eq!(copied, run);
+    true
+}
+
+/// The payload [`stage_segment`] chose: the staged copy, or the slice of
+/// `tx_buffer` itself.
+#[cfg(feature = "socket-tcp-paged")]
+fn segment_payload<'s>(
+    tx_buffer: &'s SocketBuffer<'_>,
+    scratch: &'s [u8],
+    staged: bool,
+    offset: usize,
+    size: usize,
+) -> &'s [u8] {
+    if staged {
+        scratch
+    } else {
+        tx_buffer.get_allocated(offset, size)
+    }
+}
 
 /// The state of a TCP socket, according to [RFC 793].
 ///
@@ -475,6 +524,10 @@ pub struct Socket<'a> {
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
+    /// A segment whose octets cross a page boundary of `tx_buffer`, copied
+    /// out so it goes on the wire whole. Emptied when `tx_buffer` empties.
+    #[cfg(feature = "socket-tcp-paged")]
+    tx_segment: Vec<u8>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -595,6 +648,8 @@ impl<'a> Socket<'a> {
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
             tx_buffer,
+            #[cfg(feature = "socket-tcp-paged")]
+            tx_segment: Vec::new(),
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
@@ -934,6 +989,10 @@ impl<'a> Socket<'a> {
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        #[cfg(feature = "socket-tcp-paged")]
+        {
+            self.tx_segment = Vec::new();
+        }
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -1266,6 +1325,10 @@ impl<'a> Socket<'a> {
             return Err(SendError::InvalidState);
         }
 
+        // Give back a page an earlier `send` closure took but did not fill.
+        #[cfg(feature = "socket-tcp-paged")]
+        self.tx_buffer.release(0);
+
         let old_length = self.tx_buffer.len();
         let (size, result) = f(&mut self.tx_buffer);
         if size > 0 {
@@ -1342,6 +1405,11 @@ impl<'a> Socket<'a> {
     {
         self.recv_error_check()?;
 
+        // Give back pages an earlier `recv` closure emptied: the closure's
+        // result may borrow them, so they go only on the next call.
+        #[cfg(feature = "socket-tcp-paged")]
+        self.rx_buffer.release(self.assembler.extent());
+
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
         self.remote_seq_no += size;
@@ -1380,10 +1448,14 @@ impl<'a> Socket<'a> {
     ///
     /// See also [recv](#method.recv).
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
-        self.recv_impl(|rx_buffer| {
+        let result = self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
-        })
+        });
+        // Nothing borrows the buffer now, so the pages just read go back.
+        #[cfg(feature = "socket-tcp-paged")]
+        self.rx_buffer.release(self.assembler.extent());
+        result
     }
 
     /// Peek at a sequence of received octets without removing them from
@@ -2106,6 +2178,15 @@ impl<'a> Socket<'a> {
             );
             self.tx_buffer.dequeue_allocated(ack_len);
 
+            // Acknowledged octets are never sent again: their pages go back.
+            #[cfg(feature = "socket-tcp-paged")]
+            {
+                self.tx_buffer.release(0);
+                if self.tx_buffer.is_empty() {
+                    self.tx_segment = Vec::new();
+                }
+            }
+
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
             self.tx_waker.wake();
@@ -2268,6 +2349,12 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "async")]
             self.rx_waker.wake();
         }
+
+        // Give back pages a `recv` closure emptied since the last call. Only
+        // here, after the enqueue: before it, the front contig's octets lie
+        // past both the allocated span and the assembler's extent.
+        #[cfg(feature = "socket-tcp-paged")]
+        self.rx_buffer.release(self.assembler.extent());
 
         if !self.assembler.is_empty() {
             // Print the ranges recorded in the assembler.
@@ -2660,7 +2747,17 @@ impl<'a> Socket<'a> {
                 let offset = if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
-                    repr.payload = self.tx_buffer.get_allocated(0, size);
+                    #[cfg(not(feature = "socket-tcp-paged"))]
+                    {
+                        repr.payload = self.tx_buffer.get_allocated(0, size);
+                    }
+                    #[cfg(feature = "socket-tcp-paged")]
+                    {
+                        let staged =
+                            stage_segment(&self.tx_buffer, &mut self.tx_segment, 0, size);
+                        repr.payload =
+                            segment_payload(&self.tx_buffer, &self.tx_segment, staged, 0, size);
+                    }
 
                     self.pending_fast_retransmit = false;
 
@@ -2732,7 +2829,22 @@ impl<'a> Socket<'a> {
                     };
 
                     let offset = self.flight_size();
-                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    #[cfg(not(feature = "socket-tcp-paged"))]
+                    {
+                        repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    }
+                    #[cfg(feature = "socket-tcp-paged")]
+                    {
+                        let staged =
+                            stage_segment(&self.tx_buffer, &mut self.tx_segment, offset, size);
+                        repr.payload = segment_payload(
+                            &self.tx_buffer,
+                            &self.tx_segment,
+                            staged,
+                            offset,
+                            size,
+                        );
+                    }
 
                     #[cfg(feature = "segmentation-offload")]
                     if repr.payload.len() > effective_mss {
