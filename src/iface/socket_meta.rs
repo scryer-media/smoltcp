@@ -36,6 +36,13 @@ pub(crate) struct Meta {
     pub(crate) handle: SocketHandle,
     /// See [NeighborState](struct.NeighborState.html).
     neighbor_state: NeighborState,
+    /// What the socket's `poll_at` said after its last dispatch, or `None`
+    /// when the socket may have changed since (it is dirty).
+    #[cfg(feature = "iface-egress-skip")]
+    next: Option<PollAt>,
+    /// The interface's address epoch when `next` was taken.
+    #[cfg(feature = "iface-egress-skip")]
+    epoch: u64,
 }
 
 impl Meta {
@@ -96,6 +103,30 @@ impl Meta {
         }
     }
 
+    /// Forget the cached poll time: the socket may have changed.
+    #[cfg(feature = "iface-egress-skip")]
+    pub(crate) fn mark_dirty(&mut self) {
+        self.next = None;
+    }
+
+    /// Record the socket's poll time right after it was dispatched.
+    #[cfg(feature = "iface-egress-skip")]
+    pub(crate) fn set_dispatched(&mut self, next: PollAt, epoch: u64) {
+        self.next = Some(next);
+        self.epoch = epoch;
+    }
+
+    /// The cached poll time, or `None` when the socket is dirty or the
+    /// interface's addresses changed after it was taken.
+    #[cfg(feature = "iface-egress-skip")]
+    pub(crate) fn cached_poll_at(&self, epoch: u64) -> Option<PollAt> {
+        if self.epoch == epoch {
+            self.next
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn neighbor_missing(&mut self, timestamp: Instant, neighbor: IpAddress) {
         net_trace!(
             "{}: neighbor {} missing, silencing until t+{}",
@@ -123,6 +154,10 @@ mod tests {
         Meta {
             handle: SocketHandle::default(),
             neighbor_state: NeighborState::Active,
+            #[cfg(feature = "iface-egress-skip")]
+            next: None,
+            #[cfg(feature = "iface-egress-skip")]
+            epoch: 0,
         }
     }
 

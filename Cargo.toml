@@ -104,6 +104,9 @@ defmt = ["dep:defmt", "heapless/defmt"]
 # Automatically reply on an ICMP echo request
 "auto-icmp-echo-reply" = []
 
+# Egress and `poll_at` pass over a TCP or UDP socket that has nothing due.
+"iface-egress-skip" = []
+
 default = [
   "std", "log", # needed for `cargo test --no-default-features --features default` :/
   "medium-ethernet", "medium-ip", "medium-ieee802154",

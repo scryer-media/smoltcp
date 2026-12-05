@@ -155,6 +155,13 @@ pub struct InterfaceInner {
     routes: Routes,
     #[cfg(feature = "multicast")]
     multicast: multicast::State,
+    /// Bumped whenever the addresses a socket's dispatch checks change, so
+    /// every cached poll time taken before is ignored.
+    #[cfg(feature = "iface-egress-skip")]
+    addr_epoch: u64,
+    /// Whether egress skips TCP and UDP sockets with nothing due.
+    #[cfg(feature = "iface-egress-skip")]
+    egress_skip: bool,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -296,6 +303,10 @@ impl Interface {
                 slaac: Slaac::new(),
                 #[cfg(feature = "proto-ipv6-slaac")]
                 slaac_updated: Instant::from_millis(0),
+                #[cfg(feature = "iface-egress-skip")]
+                addr_epoch: 0,
+                #[cfg(feature = "iface-egress-skip")]
+                egress_skip: true,
                 rand,
             },
         }
@@ -397,6 +408,8 @@ impl Interface {
     /// This function panics if any of the addresses are not unicast.
     pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
         f(&mut self.inner.ip_addrs);
+        #[cfg(feature = "iface-egress-skip")]
+        self.inner.bump_addr_epoch();
         InterfaceInner::flush_neighbor_cache(&mut self.inner);
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
 
@@ -432,6 +445,19 @@ impl Interface {
     /// packets addressed to that prefix.
     pub fn set_any_ip(&mut self, any_ip: bool) {
         self.inner.any_ip = any_ip;
+        #[cfg(feature = "iface-egress-skip")]
+        self.inner.bump_addr_epoch();
+    }
+
+    /// Turn the egress skip on (the default) or off.
+    ///
+    /// On, egress passes over a TCP or UDP socket that has not changed since
+    /// its last dispatch and has nothing due yet, and `poll_at` reads the
+    /// poll time cached at that dispatch. Off, every socket is dispatched and
+    /// asked on every pass, as without the `iface-egress-skip` feature.
+    #[cfg(feature = "iface-egress-skip")]
+    pub fn set_egress_skip(&mut self, on: bool) {
+        self.inner.egress_skip = on;
     }
 
     /// Get whether AnyIP is enabled.
@@ -603,7 +629,10 @@ impl Interface {
         let mut res = sockets
             .items()
             .filter_map(|item| {
+                #[cfg(not(feature = "iface-egress-skip"))]
                 let socket_poll_at = item.socket.poll_at(&mut self.inner);
+                #[cfg(feature = "iface-egress-skip")]
+                let socket_poll_at = self.inner.item_poll_at(item);
                 match item.meta.poll_at(
                     socket_poll_at,
                     |ip_addr| self.inner.has_neighbor(&ip_addr),
@@ -730,6 +759,11 @@ impl Interface {
                 continue;
             }
 
+            #[cfg(feature = "iface-egress-skip")]
+            if self.inner.egress_not_due(item) {
+                continue;
+            }
+
             let mut neighbor_addr = None;
             let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
                 neighbor_addr = Some(response.ip_repr().dst_addr());
@@ -807,6 +841,11 @@ impl Interface {
                 }),
             };
 
+            // Taken whether or not the emit succeeded: `poll_at` reads only
+            // the socket's state, which is what the next pass will see.
+            #[cfg(feature = "iface-egress-skip")]
+            self.inner.record_dispatched(item);
+
             match result {
                 Err(EgressError::Exhausted) => break, // Device buffer full.
                 Err(EgressError::Dispatch) => {
@@ -824,6 +863,23 @@ impl Interface {
         }
         result
     }
+}
+
+/// The socket kinds the egress skip covers. Their `poll_at` predicts every
+/// packet their `dispatch` sends and every state change it makes, given the
+/// interface's addresses; other kinds are dispatched and asked every pass.
+#[cfg(feature = "iface-egress-skip")]
+fn skips(socket: &Socket<'_>) -> bool {
+    let mut covered = false;
+    #[cfg(feature = "socket-tcp")]
+    {
+        covered |= matches!(socket, Socket::Tcp(_));
+    }
+    #[cfg(feature = "socket-udp")]
+    {
+        covered |= matches!(socket, Socket::Udp(_));
+    }
+    covered
 }
 
 impl InterfaceInner {
@@ -884,6 +940,48 @@ impl InterfaceInner {
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn set_ip_addrs(&mut self, addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>) {
         self.ip_addrs = addrs;
+        #[cfg(feature = "iface-egress-skip")]
+        self.bump_addr_epoch();
+    }
+
+    #[cfg(feature = "iface-egress-skip")]
+    fn bump_addr_epoch(&mut self) {
+        self.addr_epoch = self.addr_epoch.wrapping_add(1);
+    }
+
+    /// The poll time to use for an item: its cached one when the skip
+    /// covers it, otherwise the socket's own answer.
+    #[cfg(feature = "iface-egress-skip")]
+    fn item_poll_at(&mut self, item: &super::socket_set::Item<'_>) -> PollAt {
+        if self.egress_skip && skips(&item.socket) {
+            item.meta
+                .cached_poll_at(self.addr_epoch)
+                .unwrap_or(PollAt::Now)
+        } else {
+            item.socket.poll_at(self)
+        }
+    }
+
+    /// Whether egress may pass over this item without dispatching it.
+    #[cfg(feature = "iface-egress-skip")]
+    fn egress_not_due(&self, item: &super::socket_set::Item<'_>) -> bool {
+        if !(self.egress_skip && skips(&item.socket)) {
+            return false;
+        }
+        match item.meta.cached_poll_at(self.addr_epoch) {
+            Some(PollAt::Ingress) => true,
+            Some(PollAt::Time(at)) => at > self.now,
+            Some(PollAt::Now) | None => false,
+        }
+    }
+
+    /// Cache the item's poll time right after its dispatch.
+    #[cfg(feature = "iface-egress-skip")]
+    fn record_dispatched(&mut self, item: &mut super::socket_set::Item<'_>) {
+        if skips(&item.socket) {
+            let next = item.socket.poll_at(self);
+            item.meta.set_dispatched(next, self.addr_epoch);
+        }
     }
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
