@@ -120,11 +120,7 @@ impl Meta {
     /// interface's addresses changed after it was taken.
     #[cfg(feature = "iface-egress-skip")]
     pub(crate) fn cached_poll_at(&self, epoch: u64) -> Option<PollAt> {
-        if self.epoch == epoch {
-            self.next
-        } else {
-            None
-        }
+        if self.epoch == epoch { self.next } else { None }
     }
 
     pub(crate) fn neighbor_missing(&mut self, timestamp: Instant, neighbor: IpAddress) {

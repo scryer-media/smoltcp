@@ -14,7 +14,7 @@ mod ring_buffer;
 pub use self::assembler::Assembler;
 pub use self::packet_buffer::{PacketBuffer, PacketMetadata};
 #[cfg(feature = "socket-tcp-paged")]
-pub use self::paged_ring::{PagePool, PagedRing, DEFAULT_PAGE_SIZE};
+pub use self::paged_ring::{DEFAULT_PAGE_SIZE, PagePool, PagedRing};
 pub use self::ring_buffer::RingBuffer;
 
 /// A trait for setting a value to a known state.

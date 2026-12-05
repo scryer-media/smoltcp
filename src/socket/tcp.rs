@@ -14,13 +14,13 @@ use crate::socket::{Context, PollAt};
 use crate::storage::Assembler;
 #[cfg(not(feature = "socket-tcp-paged"))]
 use crate::storage::RingBuffer;
-#[cfg(feature = "socket-tcp-paged")]
-use alloc::vec::Vec;
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
     TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
 };
+#[cfg(feature = "socket-tcp-paged")]
+use alloc::vec::Vec;
 
 mod congestion;
 
@@ -2753,8 +2753,7 @@ impl<'a> Socket<'a> {
                     }
                     #[cfg(feature = "socket-tcp-paged")]
                     {
-                        let staged =
-                            stage_segment(&self.tx_buffer, &mut self.tx_segment, 0, size);
+                        let staged = stage_segment(&self.tx_buffer, &mut self.tx_segment, 0, size);
                         repr.payload =
                             segment_payload(&self.tx_buffer, &self.tx_segment, staged, 0, size);
                     }
@@ -10026,7 +10025,7 @@ mod test {
 
     /// Hand the socket the full segment that starts `index` segments into the
     /// stream, and return the ACK number of any reply it makes at once.
-    fn send_segment(s: &mut TestSocket, time: u64, index: usize) -> Option<TcpSeqNumber> {
+    fn send_segment(s: &mut TestSocket, time: i64, index: usize) -> Option<TcpSeqNumber> {
         let payload = [0u8; DEFAULT_MSS];
         let reply = send(
             s,
@@ -10046,7 +10045,7 @@ mod test {
 
     /// The ACK number of the segment the socket dispatches at `time`, if any.
     /// Every segment dispatched here is a bare ACK.
-    fn dispatched_ack(s: &mut TestSocket, time: u64) -> Option<TcpSeqNumber> {
+    fn dispatched_ack(s: &mut TestSocket, time: i64) -> Option<TcpSeqNumber> {
         s.cx.set_now(Instant::from_millis(time));
         let mut ack = None;
         let result: Result<(), ()> = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {

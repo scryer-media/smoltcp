@@ -308,8 +308,7 @@ impl<'a> PagedRing<'a> {
         // A page `[lo, hi)` is needed if it meets `[start, end)` or, when that
         // wraps, `[0, end - capacity)`.
         let needed = |lo: usize, hi: usize| {
-            covered > 0
-                && ((lo < end && hi > start) || (end > capacity && lo < end - capacity))
+            covered > 0 && ((lo < end && hi > start) || (end > capacity && lo < end - capacity))
         };
         for (index, slot) in self.pages.iter_mut().enumerate() {
             if slot.is_none() {
@@ -543,7 +542,10 @@ impl<'a> PagedRing<'a> {
             return 0;
         }
         let start_at = self.get_idx(offset);
-        cmp::min(cmp::min(size, self.length - offset), self.capacity - start_at)
+        cmp::min(
+            cmp::min(size, self.length - offset),
+            self.capacity - start_at,
+        )
     }
 
     /// Read as many allocated bytes as fit into `data`, starting `offset`
