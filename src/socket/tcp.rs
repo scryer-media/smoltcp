@@ -829,6 +829,18 @@ impl<'a> Socket<'a> {
     /// Used in internal calculations as well as packet generation.
     #[inline]
     fn scaled_window(&self) -> u16 {
+        #[cfg(feature = "socket-tcp-paged")]
+        {
+            // A buffer on a capped pool takes in only what it can have pages
+            // for. The window never moves back from what was advertised: a
+            // segment it cannot hold is dropped on arrival instead.
+            let window = self.rx_buffer.window();
+            let storable = self.rx_buffer.storable_window();
+            if storable < window {
+                let scaled = u16::try_from(storable >> self.remote_win_shift).unwrap_or(u16::MAX);
+                return scaled.max(self.last_scaled_window().unwrap_or(0));
+            }
+        }
         u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
@@ -2354,6 +2366,33 @@ impl<'a> Socket<'a> {
         let payload_len = payload.len();
         if payload_len == 0 {
             return None;
+        }
+
+        // On a capped pool the buffer may have no page for these octets. Data
+        // held out of order gives way to the octets next in sequence; a
+        // segment that still cannot be held is dropped, as one lost on the
+        // way, and the far side sends it again.
+        #[cfg(feature = "socket-tcp-paged")]
+        if !self
+            .rx_buffer
+            .reserve_unallocated(payload_offset, payload_len)
+        {
+            if payload_offset == 0 && !self.assembler.is_empty() {
+                self.assembler.clear();
+            }
+            self.rx_buffer.release(self.assembler.extent());
+            if !self
+                .rx_buffer
+                .reserve_unallocated(payload_offset, payload_len)
+            {
+                self.rx_buffer.release(self.assembler.extent());
+                net_debug!(
+                    "rx buffer: no page for {} octets at offset {}",
+                    payload_len,
+                    payload_offset
+                );
+                return None;
+            }
         }
 
         let assembler_was_empty = self.assembler.is_empty();
@@ -4749,6 +4788,97 @@ mod test {
         assert_eq!(s.recv_buffer_memory(), 2 * page);
         s.reset();
         assert_eq!((s.recv_buffer_memory(), s.send_buffer_memory()), (0, 0));
+    }
+
+    // A socket with 64-octet buffers of 16-octet pages, each holding
+    // `reserved` pages of its own and sharing `cap` more.
+    #[cfg(feature = "socket-tcp-paged")]
+    fn socket_established_on_capped_pool(reserved: usize, cap: usize) -> TestSocket {
+        let pool = crate::storage::PagePool::with_cap(16, 0, cap);
+        let mut s = socket_established_with_buffer_sizes(64, 64);
+        s.socket.rx_buffer = SocketBuffer::with_reserve(64, &pool, reserved);
+        s.socket.tx_buffer = SocketBuffer::with_reserve(64, &pool, reserved);
+        s
+    }
+
+    #[cfg(feature = "socket-tcp-paged")]
+    #[test]
+    fn test_capped_pool_receive() {
+        let mut s = socket_established_on_capped_pool(1, 0);
+        let data = |offset: usize, payload: &'static [u8]| TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + offset,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload,
+            ..SEND_TEMPL
+        };
+
+        // the reserved page fills; the window stays where it was advertised
+        let _ = send(&mut s, Instant::from_millis(0), &data(0, &[7; 16]));
+        assert_eq!(s.recv_queue(), 16);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 16),
+                window_len: 48,
+                ..RECV_TEMPL
+            }]
+        );
+
+        // octets past it have no page: dropped, in order or not
+        let _ = send(&mut s, Instant::from_millis(0), &data(16, b"abcdef"));
+        let _ = send(&mut s, Instant::from_millis(0), &data(40, b"abcdef"));
+        assert_eq!(s.recv_queue(), 16);
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.recv_buffer_memory(), 16);
+
+        // once read, the page is free for what comes next
+        let mut buf = [0; 16];
+        assert_eq!(s.recv_slice(&mut buf), Ok(16));
+        let _ = send(&mut s, Instant::from_millis(0), &data(16, b"abcdef"));
+        assert_eq!(s.recv_queue(), 6);
+    }
+
+    #[cfg(feature = "socket-tcp-paged")]
+    #[test]
+    fn test_capped_pool_in_order_data_evicts_out_of_order() {
+        let mut s = socket_established_on_capped_pool(1, 0);
+        let data = |offset: usize, payload: &'static [u8]| TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + offset,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload,
+            ..SEND_TEMPL
+        };
+
+        let _ = send(&mut s, Instant::from_millis(0), &data(20, b"ghijkl"));
+        assert_eq!(s.recv_queue(), 0);
+        assert!(!s.assembler.is_empty());
+
+        let _ = send(&mut s, Instant::from_millis(0), &data(0, b"abcdef"));
+        assert_eq!(s.recv_queue(), 6);
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.recv_buffer_memory(), 16);
+    }
+
+    #[cfg(feature = "socket-tcp-paged")]
+    #[test]
+    fn test_capped_pool_send() {
+        let mut s = socket_established_on_capped_pool(1, 1);
+        // the reserved page and the shared one
+        assert_eq!(s.send_slice(&[1; 40]), Ok(32));
+        assert_eq!(s.send_slice(&[1; 8]), Ok(0));
+        // the receive buffer keeps its own reserve
+        let _ = send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(s.recv_queue(), 6);
     }
 
     #[test]

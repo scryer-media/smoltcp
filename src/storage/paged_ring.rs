@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::cmp;
 use core::fmt;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use managed::ManagedSlice;
 use std::sync::Mutex;
 
@@ -42,6 +42,12 @@ struct FreePage {
 struct PoolShared {
     page_size: usize,
     limit: usize,
+    /// The most shared pages the buffers may hold at once.
+    cap: usize,
+    /// Shared pages held now: those a buffer holds past its reserve.
+    shared_out: AtomicUsize,
+    /// Every page held now, reserved or shared.
+    out: AtomicUsize,
     free: Mutex<Vec<FreePage>>,
     next_owner: AtomicU64,
 }
@@ -51,6 +57,13 @@ struct PoolShared {
 /// Holds at most `limit` pages; a page released past that is freed. A page
 /// that goes to a different buffer than the one that last held it is zeroed
 /// first, so no buffer ever exposes another buffer's bytes.
+///
+/// A pool built by [`PagePool::with_cap`] also bounds the memory its buffers
+/// hold. Each buffer may always hold the pages it reserved
+/// ([`PagedRing::with_reserve`]); every page past that is a shared page, and
+/// the buffers together hold at most `cap` of those. A buffer that cannot have
+/// a page takes in no more octets until one is free: a TCP socket then
+/// advertises a smaller window, or accepts less from `send`.
 #[derive(Clone)]
 pub struct PagePool {
     shared: Arc<PoolShared>,
@@ -61,6 +74,8 @@ impl fmt::Debug for PagePool {
         f.debug_struct("PagePool")
             .field("page_size", &self.shared.page_size)
             .field("limit", &self.shared.limit)
+            .field("cap", &self.shared.cap)
+            .field("held", &self.pages_held())
             .field("free", &self.free_pages())
             .finish()
     }
@@ -72,11 +87,23 @@ impl PagePool {
     /// # Panics
     /// Panics if `page_size` is zero.
     pub fn new(page_size: usize, limit: usize) -> PagePool {
+        PagePool::with_cap(page_size, limit, usize::MAX)
+    }
+
+    /// A pool as [`PagePool::new`] builds, whose buffers together hold at most
+    /// `cap` pages past the ones each reserved.
+    ///
+    /// # Panics
+    /// Panics if `page_size` is zero.
+    pub fn with_cap(page_size: usize, limit: usize, cap: usize) -> PagePool {
         assert!(page_size > 0, "a page holds at least one byte");
         PagePool {
             shared: Arc::new(PoolShared {
                 page_size,
                 limit,
+                cap,
+                shared_out: AtomicUsize::new(0),
+                out: AtomicUsize::new(0),
                 free: Mutex::new(Vec::with_capacity(limit)),
                 next_owner: AtomicU64::new(1),
             }),
@@ -93,6 +120,37 @@ impl PagePool {
         self.lock().len()
     }
 
+    /// How many pages the pool's buffers hold now, reserved and shared.
+    pub fn pages_held(&self) -> usize {
+        self.shared.out.load(Ordering::Relaxed)
+    }
+
+    /// How many shared pages the pool's buffers hold now.
+    pub fn shared_pages_held(&self) -> usize {
+        self.shared.shared_out.load(Ordering::Relaxed)
+    }
+
+    /// The most shared pages the pool's buffers may hold, or `usize::MAX`
+    /// for a pool with no cap.
+    pub fn cap(&self) -> usize {
+        self.shared.cap
+    }
+
+    /// Shared pages still to be had.
+    fn shared_free(&self) -> usize {
+        self.shared.cap.saturating_sub(self.shared_pages_held())
+    }
+
+    /// Count one more shared page, unless the cap is reached.
+    fn claim_shared(&self) -> bool {
+        self.shared
+            .shared_out
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                (held < self.shared.cap).then_some(held + 1)
+            })
+            .is_ok()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<FreePage>> {
         self.shared
             .free
@@ -104,7 +162,20 @@ impl PagePool {
         self.shared.next_owner.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn take(&self, owner: u64) -> Box<[u8]> {
+    /// A page for `owner`. One past the owner's reserve (`shared`) is had
+    /// only under the cap, unless `forced`.
+    fn take(&self, owner: u64, shared: bool, forced: bool) -> Option<Box<[u8]>> {
+        if shared && !self.claim_shared() {
+            if !forced {
+                return None;
+            }
+            self.shared.shared_out.fetch_add(1, Ordering::Relaxed);
+        }
+        self.shared.out.fetch_add(1, Ordering::Relaxed);
+        Some(self.take_page(owner))
+    }
+
+    fn take_page(&self, owner: u64) -> Box<[u8]> {
         let reused = self.lock().pop();
         match reused {
             Some(FreePage { owner: last, page }) if last == owner => page,
@@ -116,7 +187,11 @@ impl PagePool {
         }
     }
 
-    fn give(&self, owner: u64, page: Box<[u8]>) {
+    fn give(&self, owner: u64, shared: bool, page: Box<[u8]>) {
+        if shared {
+            self.shared.shared_out.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.shared.out.fetch_sub(1, Ordering::Relaxed);
         let mut free = self.lock();
         if free.len() < self.shared.limit {
             free.push(FreePage { owner, page });
@@ -133,6 +208,8 @@ pub struct PagedRing<'a> {
     length: usize,
     /// Pages allocated now.
     held: usize,
+    /// Pages this buffer may always hold, whatever the pool's cap.
+    reserved: usize,
     owner: u64,
     pool: PagePool,
     _storage: PhantomData<&'a mut [u8]>,
@@ -153,6 +230,12 @@ impl<'a> PagedRing<'a> {
     /// A buffer of `capacity` bytes taking its pages from `pool`. Holds no
     /// pages until it is written.
     pub fn with_pool(capacity: usize, pool: &PagePool) -> PagedRing<'a> {
+        PagedRing::with_reserve(capacity, pool, 0)
+    }
+
+    /// A buffer as [`Self::with_pool`] builds, which may always hold
+    /// `reserved` pages. Pages past those count against the pool's cap.
+    pub fn with_reserve(capacity: usize, pool: &PagePool, reserved: usize) -> PagedRing<'a> {
         let page_size = pool.page_size();
         let mut pages = Vec::new();
         pages.resize_with(capacity.div_ceil(page_size), || None);
@@ -162,6 +245,7 @@ impl<'a> PagedRing<'a> {
             read_at: 0,
             length: 0,
             held: 0,
+            reserved,
             owner: pool.owner_id(),
             pool: pool.clone(),
             _storage: PhantomData,
@@ -219,9 +303,57 @@ impl<'a> PagedRing<'a> {
         self.window() == 0
     }
 
+    /// Return the number of bytes that can be added to the buffer with the
+    /// pages it holds and the pages it can still have. Equal to
+    /// [`Self::window`] on a pool with no cap.
+    pub fn storable_window(&self) -> usize {
+        let window = self.window();
+        if self.pool.cap() == usize::MAX || window == 0 {
+            return window;
+        }
+        let page_size = self.pool.page_size();
+        let at = self.get_idx(self.length);
+        let in_page = if self.pages[at / page_size].is_some() {
+            self.run_from(at)
+        } else {
+            0
+        };
+        let pages = self.reserved.saturating_sub(self.held) + self.pool.shared_free();
+        cmp::min(
+            window,
+            in_page.saturating_add(pages.saturating_mul(page_size)),
+        )
+    }
+
     /// Pages allocated now.
     pub fn pages_held(&self) -> usize {
         self.held
+    }
+
+    /// Pages this buffer may always hold.
+    pub fn pages_reserved(&self) -> usize {
+        self.reserved
+    }
+
+    /// Make sure every page under `size` unallocated bytes starting `offset`
+    /// past the allocated span exists, and say whether they all do. On a
+    /// pool with no cap this always succeeds.
+    #[must_use]
+    pub fn reserve_unallocated(&mut self, offset: usize, size: usize) -> bool {
+        if offset.saturating_add(size) > self.window() {
+            return false;
+        }
+        let mut at = self.get_idx(self.length + offset);
+        let mut size = size;
+        while size > 0 {
+            if !self.ensure_page(at, false) {
+                return false;
+            }
+            let run = cmp::min(size, self.run_from(at));
+            size -= run;
+            at = (at + run) % self.capacity;
+        }
+        true
     }
 
     /// The size of one page, in bytes.
@@ -244,20 +376,27 @@ impl<'a> PagedRing<'a> {
         cmp::min(page_end, self.capacity) - at
     }
 
-    /// Make sure the page holding logical index `at` exists.
-    fn ensure_page(&mut self, at: usize) {
+    /// Make sure the page holding logical index `at` exists, and say whether
+    /// it does. A page past the reserve is had only under the pool's cap,
+    /// unless `forced`.
+    fn ensure_page(&mut self, at: usize, forced: bool) -> bool {
         let page = at / self.pool.page_size();
         if self.pages[page].is_none() {
-            self.pages[page] = Some(self.pool.take(self.owner));
+            let shared = self.held >= self.reserved;
+            let Some(taken) = self.pool.take(self.owner, shared, forced) else {
+                return false;
+            };
+            self.pages[page] = Some(taken);
             self.held += 1;
         }
+        true
     }
 
     /// Make sure every page covering `size` bytes from logical index `at`
     /// (wrapping) exists.
     fn ensure_span(&mut self, mut at: usize, mut size: usize) {
         while size > 0 {
-            self.ensure_page(at);
+            self.ensure_page(at, true);
             let run = cmp::min(size, self.run_from(at));
             size -= run;
             at = (at + run) % self.capacity;
@@ -318,8 +457,9 @@ impl<'a> PagedRing<'a> {
             let hi = cmp::min(lo + page_size, capacity);
             if !needed(lo, hi) {
                 let page = slot.take().expect("checked above");
+                let shared = self.held > self.reserved;
                 self.held -= 1;
-                self.pool.give(self.owner, page);
+                self.pool.give(self.owner, shared, page);
             }
         }
     }
@@ -341,9 +481,9 @@ impl<'a> PagedRing<'a> {
             self.read_at = 0;
         }
         let write_at = self.get_idx(self.length);
-        let max_size = self.contiguous_window();
-        if max_size > 0 {
-            self.ensure_page(write_at);
+        let mut max_size = self.contiguous_window();
+        if max_size > 0 && !self.ensure_page(write_at, false) {
+            max_size = 0;
         }
         let length = &mut self.length;
         let slice: &'b mut [u8] = if max_size == 0 {
@@ -474,10 +614,9 @@ impl<'a> PagedRing<'a> {
         let start_at = self.get_idx(self.length + offset);
         size = cmp::min(size, self.window() - offset);
         size = cmp::min(size, self.run_from_checked(start_at));
-        if size == 0 {
+        if size == 0 || !self.ensure_page(start_at, false) {
             return &mut [];
         }
-        self.ensure_page(start_at);
         self.slice_mut(start_at, size)
     }
 
@@ -589,7 +728,9 @@ impl<'a, T: Into<ManagedSlice<'a, u8>>> From<T> for PagedRing<'a> {
 impl Drop for PagedRing<'_> {
     fn drop(&mut self) {
         for page in self.pages.iter_mut().filter_map(Option::take) {
-            self.pool.give(self.owner, page);
+            let shared = self.held > self.reserved;
+            self.held -= 1;
+            self.pool.give(self.owner, shared, page);
         }
     }
 }
@@ -871,5 +1012,49 @@ mod test {
         assert!(ring.get_unallocated(0, 4).is_empty());
         assert!(ring.get_allocated(0, 4).is_empty());
         ring.clear();
+    }
+
+    #[test]
+    fn a_capped_pool_bounds_the_pages_past_each_reserve() {
+        let pool = PagePool::with_cap(16, 0, 1);
+        let mut first = PagedRing::with_reserve(64, &pool, 1);
+        let mut second = PagedRing::with_reserve(64, &pool, 1);
+
+        // one reserved page and the pool's one shared page
+        assert_eq!(first.storable_window(), 32);
+        assert_eq!(first.enqueue_slice(&[1; 40]), 32);
+        assert_eq!((first.window(), first.storable_window()), (32, 0));
+        assert_eq!((pool.pages_held(), pool.shared_pages_held()), (2, 1));
+
+        // the other buffer still has its reserve, and no more
+        assert_eq!(second.enqueue_slice(&[2; 40]), 16);
+        assert!(!second.reserve_unallocated(0, 1));
+        assert!(second.get_unallocated(0, 4).is_empty());
+        assert_eq!((pool.pages_held(), pool.shared_pages_held()), (3, 1));
+
+        // a page given back is the shared one, and the other buffer has it
+        let mut out = [0u8; 16];
+        assert_eq!(first.dequeue_slice(&mut out), 16);
+        first.release(0);
+        assert_eq!((pool.pages_held(), pool.shared_pages_held()), (2, 0));
+        assert_eq!(second.storable_window(), 16);
+        assert_eq!(second.enqueue_slice(&[2; 24]), 16);
+        assert_eq!((pool.pages_held(), pool.shared_pages_held()), (3, 1));
+
+        drop(first);
+        drop(second);
+        assert_eq!((pool.pages_held(), pool.shared_pages_held()), (0, 0));
+    }
+
+    #[test]
+    fn a_pool_with_no_cap_stores_the_whole_window() {
+        let pool = PagePool::new(16, 0);
+        let mut ring = PagedRing::with_pool(64, &pool);
+        assert_eq!(ring.storable_window(), 64);
+        assert!(ring.reserve_unallocated(20, 30));
+        assert!(!ring.reserve_unallocated(20, 60));
+        assert_eq!(ring.enqueue_slice(&[1; 64]), 64);
+        assert_eq!(pool.pages_held(), 4);
+        assert_eq!(pool.shared_pages_held(), 4);
     }
 }
