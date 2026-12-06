@@ -224,6 +224,9 @@ struct RttEstimator {
     rto_count: u8,
     /// Lower bound of the computed RTO, in milliseconds.
     min_rto: u32,
+    /// The RTO before any backing off: the one the last measurement gave,
+    /// or the initial one.
+    base_rto: u32,
 }
 
 impl Default for RttEstimator {
@@ -237,6 +240,7 @@ impl Default for RttEstimator {
             max_seq_sent: None,
             rto_count: 0,
             min_rto: RTTE_MIN_RTO,
+            base_rto: RTTE_INITIAL_RTO,
         }
     }
 }
@@ -273,6 +277,7 @@ impl RttEstimator {
             (self.srtt + margin.max(self.min_rto)).min(RTTE_MAX_RTO)
         };
 
+        self.base_rto = self.rto;
         self.rto_count = 0;
 
         tcp_trace!(
@@ -304,6 +309,17 @@ impl RttEstimator {
         {
             self.sample((timestamp - sent_timestamp).total_millis() as u32);
             self.timestamp = None;
+        }
+    }
+
+    /// New data was acknowledged: the path delivers again, so the backing
+    /// off ends. Without this a stream that has nothing new left to send,
+    /// and so can take no new measurement, keeps every doubling it was
+    /// given until it finishes.
+    fn on_progress(&mut self) {
+        if self.rto != self.base_rto {
+            self.rto = self.base_rto;
+            self.rto_count = 0;
         }
     }
 
@@ -2225,6 +2241,7 @@ impl<'a> Socket<'a> {
             .set_remote_window(new_remote_win_len);
 
         if ack_len > 0 {
+            self.rtte.on_progress();
             // Dequeue acknowledged octets.
             debug_assert!(self.tx_buffer.len() >= ack_len);
             tcp_trace!(
@@ -2783,6 +2800,7 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        let mut is_fast_retransmit = false;
 
         #[cfg_attr(
             not(feature = "segmentation-offload"),
@@ -2860,7 +2878,7 @@ impl<'a> Socket<'a> {
                             segment_payload(&self.tx_buffer, &self.tx_segment, staged, 0, size);
                     }
 
-                    self.pending_fast_retransmit = false;
+                    is_fast_retransmit = true;
 
                     0
                 } else {
@@ -3028,6 +3046,14 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
+
+        // Only now is the fast retransmit done. A device with no room refuses
+        // the segment above, and by then the retransmit timer is already off:
+        // forgetting the retransmit as well would leave data in flight with
+        // nothing left to send it again.
+        if is_fast_retransmit {
+            self.pending_fast_retransmit = false;
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -7488,6 +7514,100 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + (3 * 5)),
             ..SEND_TEMPL
         });
+    }
+
+    #[test]
+    fn test_fast_retransmit_refused_by_the_device_is_sent_at_the_next_poll() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+
+        // Normal ACK of previously received segment
+        send!(s, time 0, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        });
+
+        // Everything queued goes out, so nothing new is left to send.
+        s.send_slice(b"aaaBBBcccDDD").unwrap();
+        for (index, payload) in [b"aaa", b"BBB", b"ccc", b"DDD"].into_iter().enumerate() {
+            recv!(s, time 1000 + index as i64, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + (3 * index),
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &payload[..],
+                ..RECV_TEMPL
+            }));
+        }
+
+        // The first segment was lost: three duplicate ACKs ask for it.
+        for at in [1050, 1055, 1060] {
+            send!(s, time at, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+
+        // The device has no room for the fast retransmit.
+        s.cx.set_now(Instant::from_millis(1100));
+        let refused: Result<(), ()> = s.socket.dispatch(&mut s.cx, |_, _, _| Err(()));
+        assert_eq!(refused, Err(()));
+
+        // It is still owed, and goes out once the device has room.
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(s, time 1105, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaa"[..],
+            ..RECV_TEMPL
+        }));
+        // And the data in flight has a retransmit timer again.
+        assert!(s.timer.is_retransmit());
+    }
+
+    #[test]
+    fn test_rto_backoff_ends_when_new_data_is_acknowledged() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        let rto = s.rtte.retransmission_timeout();
+
+        s.send_slice(b"aaaBBB").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaa"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"BBB"[..],
+            ..RECV_TEMPL
+        }));
+
+        // Both are lost twice: the timer backs off twice.
+        let mut at = rto.total_millis() as i64 + 1;
+        for _ in 0..2 {
+            for (index, payload) in [b"aaa", b"BBB"].into_iter().enumerate() {
+                recv!(s, time at, Ok(TcpRepr {
+                    seq_number: LOCAL_SEQ + 1 + (3 * index),
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload:    &payload[..],
+                    ..RECV_TEMPL
+                }));
+            }
+            at += s.rtte.retransmission_timeout().total_millis() as i64 + 1;
+        }
+        assert_eq!(s.rtte.retransmission_timeout(), rto * 4);
+
+        // The first arrives. Nothing new is left to send, so no measurement
+        // can follow, and the second must not wait out the doubled timer.
+        send!(s, time at, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 3),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.rtte.retransmission_timeout(), rto);
     }
 
     #[test]
