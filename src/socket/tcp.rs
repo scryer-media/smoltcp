@@ -4697,38 +4697,52 @@ mod test {
         // queued send data holds its page until it is acknowledged
         s.send_slice(b"abcdef").unwrap();
         assert_eq!(s.send_buffer_memory(), page);
-        recv!(s, [TcpRepr {
-            seq_number: LOCAL_SEQ + 1,
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload: &b"abcdef"[..],
-            window_len: (3 * page) as u16,
-            ..RECV_TEMPL
-        }]);
-        send!(s, TcpRepr {
-            seq_number: REMOTE_SEQ + 1,
-            ack_number: Some(LOCAL_SEQ + 1 + 6),
-            ..SEND_TEMPL
-        });
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                window_len: (3 * page) as u16,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
         assert_eq!(s.send_buffer_memory(), 0);
 
         // out-of-order data holds the page it lands in
-        let _ = send(&mut s, Instant::from_millis(0), &TcpRepr {
-            seq_number: REMOTE_SEQ + 1 + page + 10,
-            ack_number: Some(LOCAL_SEQ + 1 + 6),
-            payload: &b"ghijkl"[..],
-            ..SEND_TEMPL
-        });
+        let _ = send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + page + 10,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                payload: &b"ghijkl"[..],
+                ..SEND_TEMPL
+            },
+        );
         assert_eq!(s.recv_queue(), 0);
         assert_eq!(s.recv_buffer_memory(), page);
 
         // in-order data takes a second page; the pages up to the out-of-order
         // data stay after it is read, and go back once the socket is reset
-        let _ = send(&mut s, Instant::from_millis(0), &TcpRepr {
-            seq_number: REMOTE_SEQ + 1,
-            ack_number: Some(LOCAL_SEQ + 1 + 6),
-            payload: &b"abcdef"[..],
-            ..SEND_TEMPL
-        });
+        let _ = send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            },
+        );
         assert_eq!(s.recv_buffer_memory(), 2 * page);
         let mut buf = [0; 6];
         assert_eq!(s.recv_slice(&mut buf), Ok(6));
