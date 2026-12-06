@@ -1,3 +1,10 @@
+#[cfg(all(
+    feature = "iface-egress-due",
+    feature = "medium-ip",
+    feature = "proto-ipv4",
+    feature = "socket-tcp"
+))]
+mod egress_due;
 #[cfg(feature = "proto-ipv4")]
 mod ipv4;
 #[cfg(feature = "proto-ipv6")]

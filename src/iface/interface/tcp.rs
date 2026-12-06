@@ -29,7 +29,7 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        #[cfg(not(feature = "iface-tcp-lookup"))]
+        #[cfg(not(any(feature = "iface-tcp-lookup", feature = "iface-egress-due")))]
         for item in sockets.items_mut() {
             let Some(tcp_socket) = Socket::downcast_mut(&mut item.socket) else {
                 continue;
@@ -43,12 +43,31 @@ impl InterfaceInner {
             }
         }
 
+        // As above, but the set lists the socket as changed, which takes the
+        // set and not just the socket.
+        #[cfg(all(not(feature = "iface-tcp-lookup"), feature = "iface-egress-due"))]
+        {
+            let owner = sockets.items_mut().find_map(|item| {
+                let tcp_socket = Socket::downcast_mut(&mut item.socket)?;
+                tcp_socket
+                    .accepts(self, &ip_repr, &tcp_repr)
+                    .then_some(item.meta.handle)
+            });
+            if let Some(item) = owner.and_then(|handle| sockets.changed_item(handle)) {
+                let tcp_socket = Socket::downcast_mut(&mut item.socket)?;
+                return tcp_socket
+                    .process(self, &ip_repr, &tcp_repr)
+                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+            }
+        }
+
         #[cfg(feature = "iface-tcp-lookup")]
         if let Some((handle, record)) = self.tcp_owner(sockets, &ip_repr, &tcp_repr) {
             let key = segment_key(&ip_repr, &tcp_repr);
-            let item = sockets.item_mut(handle)?;
             #[cfg(feature = "iface-egress-skip")]
-            item.meta.mark_dirty();
+            let item = sockets.changed_item(handle)?;
+            #[cfg(not(feature = "iface-egress-skip"))]
+            let item = sockets.item_mut(handle)?;
             let tcp_socket = Socket::downcast_mut(&mut item.socket)?;
             let reply = tcp_socket.process(self, &ip_repr, &tcp_repr);
             // A listener that took a SYN now holds the tuple.

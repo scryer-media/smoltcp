@@ -45,6 +45,30 @@ pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
     #[cfg(feature = "iface-tcp-lookup")]
     lookup: TcpLookup,
+    #[cfg(feature = "iface-egress-due")]
+    due: Due,
+}
+
+/// Which sockets egress has to visit.
+///
+/// A socket is on `listed` from the moment it may have changed until egress
+/// next visits it, and stays there while its poll time is "now". A socket
+/// whose poll time is a moment to come is filed in `timed` under that moment.
+/// A socket in neither has nothing to send until something changes it.
+///
+/// Both hold slot numbers, and either may name a slot whose socket has gone
+/// or been replaced: a listed slot is visited once more for nothing, and a
+/// timer counts only while the socket in its slot is filed under its time.
+#[cfg(feature = "iface-egress-due")]
+#[derive(Debug, Default)]
+struct Due {
+    listed: alloc::vec::Vec<usize>,
+    timed: alloc::collections::BTreeSet<(crate::time::Instant, usize)>,
+    /// The interface's address epoch when egress last visited every socket,
+    /// or `None` when the next pass has to visit them all.
+    epoch: Option<u64>,
+    /// The last pass's visiting order, kept for its allocation.
+    spare: alloc::vec::Vec<usize>,
 }
 
 /// A TCP four-tuple: the local endpoint, then the remote one.
@@ -79,6 +103,8 @@ impl<'a> SocketSet<'a> {
             sockets,
             #[cfg(feature = "iface-tcp-lookup")]
             lookup: TcpLookup::default(),
+            #[cfg(feature = "iface-egress-due")]
+            due: Due::default(),
         }
     }
 
@@ -100,21 +126,25 @@ impl<'a> SocketSet<'a> {
 
         let socket = socket.upcast();
 
-        for (index, slot) in self.sockets.iter_mut().enumerate() {
-            if slot.inner.is_none() {
-                return put(index, slot, socket);
-            }
+        let free = self.sockets.iter().position(|slot| slot.inner.is_none());
+        let index = match free {
+            Some(index) => index,
+            None => match &mut self.sockets {
+                ManagedSlice::Borrowed(_) => panic!("adding a socket to a full SocketSet"),
+                #[cfg(feature = "alloc")]
+                ManagedSlice::Owned(sockets) => {
+                    sockets.push(SocketStorage { inner: None });
+                    sockets.len() - 1
+                }
+            },
+        };
+        let handle = put(index, &mut self.sockets[index], socket);
+        // A new socket has never been dispatched.
+        #[cfg(feature = "iface-egress-due")]
+        if let Some(item) = self.sockets[index].inner.as_mut() {
+            list(&mut self.due.listed, item);
         }
-
-        match &mut self.sockets {
-            ManagedSlice::Borrowed(_) => panic!("adding a socket to a full SocketSet"),
-            #[cfg(feature = "alloc")]
-            ManagedSlice::Owned(sockets) => {
-                sockets.push(SocketStorage { inner: None });
-                let index = sockets.len() - 1;
-                put(index, &mut sockets[index], socket)
-            }
-        }
+        handle
     }
 
     /// Get a socket from the set by its handle, as mutable.
@@ -141,6 +171,8 @@ impl<'a> SocketSet<'a> {
             Some(item) => {
                 #[cfg(feature = "iface-egress-skip")]
                 item.meta.mark_dirty();
+                #[cfg(feature = "iface-egress-due")]
+                list(&mut self.due.listed, item);
                 #[cfg(feature = "iface-tcp-lookup")]
                 touch(&mut self.lookup.touched, item);
                 T::downcast_mut(&mut item.socket)
@@ -177,12 +209,16 @@ impl<'a> SocketSet<'a> {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (SocketHandle, &mut Socket<'a>)> {
         #[cfg(feature = "iface-tcp-lookup")]
         let touched = &mut self.lookup.touched;
+        #[cfg(feature = "iface-egress-due")]
+        let listed = &mut self.due.listed;
         self.sockets
             .iter_mut()
             .filter_map(|x| x.inner.as_mut())
             .map(move |i| {
                 #[cfg(feature = "iface-egress-skip")]
                 i.meta.mark_dirty();
+                #[cfg(feature = "iface-egress-due")]
+                list(listed, i);
                 #[cfg(feature = "iface-tcp-lookup")]
                 touch(touched, i);
                 (i.meta.handle, &mut i.socket)
@@ -223,6 +259,17 @@ impl<'a> SocketSet<'a> {
     #[cfg(feature = "iface-tcp-lookup")]
     pub(crate) fn item_mut(&mut self, handle: SocketHandle) -> Option<&mut Item<'a>> {
         self.sockets.get_mut(handle.0)?.inner.as_mut()
+    }
+
+    /// The socket in a slot, marked as changed: the interface is about to
+    /// hand it a packet.
+    #[cfg(feature = "iface-egress-skip")]
+    pub(crate) fn changed_item(&mut self, handle: SocketHandle) -> Option<&mut Item<'a>> {
+        let item = self.sockets.get_mut(handle.0)?.inner.as_mut()?;
+        item.meta.mark_dirty();
+        #[cfg(feature = "iface-egress-due")]
+        list(&mut self.due.listed, item);
+        Some(item)
     }
 
     /// Drop the lookup entries that a socket the application changed may
@@ -276,6 +323,126 @@ impl<'a> SocketSet<'a> {
             }
         }
         self.lookup.map.insert(key, handle);
+    }
+}
+
+#[cfg(feature = "iface-egress-due")]
+impl<'a> SocketSet<'a> {
+    /// The address epoch of the last pass that visited every socket.
+    pub(crate) fn due_epoch(&self) -> Option<u64> {
+        self.due.epoch
+    }
+
+    /// Record that a pass visits every socket (`Some`), or that the next one
+    /// has to (`None`).
+    pub(crate) fn set_due_epoch(&mut self, epoch: Option<u64>) {
+        self.due.epoch = epoch;
+    }
+
+    /// The slots egress visits at `now`, in slot order: every slot when
+    /// `all`, otherwise the listed ones and those whose time has come. Give
+    /// the order back with [`Self::visited`].
+    pub(crate) fn take_due(
+        &mut self,
+        now: crate::time::Instant,
+        all: bool,
+    ) -> alloc::vec::Vec<usize> {
+        let mut order = core::mem::take(&mut self.due.spare);
+        order.clear();
+        if all {
+            self.due.listed.clear();
+            self.due.timed.clear();
+            order.extend(0..self.sockets.len());
+            return order;
+        }
+        order.append(&mut self.due.listed);
+        while let Some(&(at, index)) = self.due.timed.first() {
+            if at > now {
+                break;
+            }
+            self.due.timed.pop_first();
+            order.push(index);
+        }
+        order.sort_unstable();
+        order.dedup();
+        order
+    }
+
+    /// The socket in a slot being visited: off the list, with the time it
+    /// was filed under. It does not mark the socket as changed.
+    pub(crate) fn visit(
+        &mut self,
+        index: usize,
+    ) -> Option<(&mut Item<'a>, Option<crate::time::Instant>)> {
+        let item = self.sockets.get_mut(index)?.inner.as_mut()?;
+        item.meta.listed = false;
+        let filed = item.meta.timer.take();
+        Some((item, filed))
+    }
+
+    /// After a visit: list the socket again (`again`), or file it under
+    /// `timer`, the time it next has something to send, if any.
+    pub(crate) fn leave(
+        &mut self,
+        index: usize,
+        filed: Option<crate::time::Instant>,
+        again: bool,
+        timer: Option<crate::time::Instant>,
+    ) {
+        let Some(item) = self.sockets.get_mut(index).and_then(|x| x.inner.as_mut()) else {
+            return;
+        };
+        if filed != timer {
+            if let Some(filed) = filed {
+                self.due.timed.remove(&(filed, index));
+            }
+        }
+        // The entry under `filed` is gone already when its time had come, so
+        // an unchanged time is filed again.
+        item.meta.timer = timer;
+        if let Some(timer) = timer {
+            self.due.timed.insert((timer, index));
+        }
+        if again {
+            list(&mut self.due.listed, item);
+        }
+    }
+
+    /// End a pass: `rest` are the slots it did not reach, which the next
+    /// pass visits, and `order` is the vector [`Self::take_due`] gave.
+    pub(crate) fn visited(&mut self, order: alloc::vec::Vec<usize>, rest: core::ops::Range<usize>) {
+        for index in &order[rest] {
+            if let Some(item) = self.sockets.get_mut(*index).and_then(|x| x.inner.as_mut()) {
+                item.meta.listed = false;
+                list(&mut self.due.listed, item);
+            }
+        }
+        self.due.spare = order;
+    }
+
+    /// The listed sockets.
+    pub(crate) fn listed_items(&self) -> impl Iterator<Item = &Item<'a>> + '_ {
+        self.due
+            .listed
+            .iter()
+            .filter_map(|index| self.sockets.get(*index)?.inner.as_ref())
+    }
+
+    /// The earliest time a socket is filed under.
+    pub(crate) fn first_timer(&self) -> Option<crate::time::Instant> {
+        self.due.timed.iter().find_map(|(at, index)| {
+            let item = self.sockets.get(*index)?.inner.as_ref()?;
+            (item.meta.timer == Some(*at)).then_some(*at)
+        })
+    }
+}
+
+/// Put a socket on the list of sockets egress visits next.
+#[cfg(feature = "iface-egress-due")]
+fn list(listed: &mut alloc::vec::Vec<usize>, item: &mut Item) {
+    if !item.meta.listed {
+        item.meta.listed = true;
+        listed.push(item.meta.handle.0);
     }
 }
 

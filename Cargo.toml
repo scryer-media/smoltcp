@@ -111,6 +111,10 @@ defmt = ["dep:defmt", "heapless/defmt"]
 # Egress and `poll_at` pass over a TCP or UDP socket that has nothing due.
 "iface-egress-skip" = []
 
+# Egress and `poll_at` visit only the sockets that changed since their last
+# dispatch or whose time has come, instead of walking the whole set.
+"iface-egress-due" = ["alloc", "iface-egress-skip"]
+
 # TCP ingress finds the socket holding a segment's four-tuple through a map
 # instead of offering the segment to every socket. A socket holding the tuple
 # wins over a listening socket.

@@ -43,6 +43,12 @@ pub(crate) struct Meta {
     /// The interface's address epoch when `next` was taken.
     #[cfg(feature = "iface-egress-skip")]
     epoch: u64,
+    /// The socket is on its set's list of sockets egress visits next.
+    #[cfg(feature = "iface-egress-due")]
+    pub(crate) listed: bool,
+    /// The time the socket is filed under in its set's timers.
+    #[cfg(feature = "iface-egress-due")]
+    pub(crate) timer: Option<Instant>,
     /// The four-tuple the TCP lookup last recorded for this socket.
     #[cfg(feature = "iface-tcp-lookup")]
     pub(crate) lookup_key: Option<super::socket_set::TcpKey>,
@@ -110,6 +116,13 @@ impl Meta {
         }
     }
 
+    /// Whether egress is holding this socket back until its neighbor is
+    /// found.
+    #[cfg(feature = "iface-egress-due")]
+    pub(crate) fn waits_for_neighbor(&self) -> bool {
+        matches!(self.neighbor_state, NeighborState::Waiting { .. })
+    }
+
     /// Forget the cached poll time: the socket may have changed.
     #[cfg(feature = "iface-egress-skip")]
     pub(crate) fn mark_dirty(&mut self) {
@@ -161,6 +174,10 @@ mod tests {
             next: None,
             #[cfg(feature = "iface-egress-skip")]
             epoch: 0,
+            #[cfg(feature = "iface-egress-due")]
+            listed: false,
+            #[cfg(feature = "iface-egress-due")]
+            timer: None,
             #[cfg(feature = "iface-tcp-lookup")]
             lookup_key: None,
             #[cfg(feature = "iface-tcp-lookup")]

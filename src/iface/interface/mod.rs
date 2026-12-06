@@ -162,6 +162,10 @@ pub struct InterfaceInner {
     /// Whether egress skips TCP and UDP sockets with nothing due.
     #[cfg(feature = "iface-egress-skip")]
     egress_skip: bool,
+    /// Whether egress visits only the sockets its set lists or has a timer
+    /// for.
+    #[cfg(feature = "iface-egress-due")]
+    egress_due: bool,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -307,6 +311,8 @@ impl Interface {
                 addr_epoch: 0,
                 #[cfg(feature = "iface-egress-skip")]
                 egress_skip: true,
+                #[cfg(feature = "iface-egress-due")]
+                egress_due: true,
                 rand,
             },
         }
@@ -458,6 +464,18 @@ impl Interface {
     #[cfg(feature = "iface-egress-skip")]
     pub fn set_egress_skip(&mut self, on: bool) {
         self.inner.egress_skip = on;
+    }
+
+    /// Turn the due list on (the default) or off. It takes the egress skip.
+    ///
+    /// On, egress and `poll_at` visit only the sockets that changed since
+    /// their last dispatch or whose cached poll time has come, in slot order.
+    /// Off, they walk the whole set on every pass, as without the
+    /// `iface-egress-due` feature. Either way the same sockets are
+    /// dispatched in the same order.
+    #[cfg(feature = "iface-egress-due")]
+    pub fn set_egress_due(&mut self, on: bool) {
+        self.inner.egress_due = on;
     }
 
     /// Get whether AnyIP is enabled.
@@ -625,25 +643,40 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
+        #[cfg(feature = "iface-egress-due")]
+        let listed_only = self.inner.due_listed(sockets);
+        let inner = &mut self.inner;
+        let mut socket_at = |item: &super::socket_set::Item<'_>| {
+            #[cfg(not(feature = "iface-egress-skip"))]
+            let socket_poll_at = item.socket.poll_at(inner);
+            #[cfg(feature = "iface-egress-skip")]
+            let socket_poll_at = inner.item_poll_at(item);
+            match item.meta.poll_at(
+                socket_poll_at,
+                |ip_addr| inner.has_neighbor(&ip_addr),
+                timestamp,
+            ) {
+                PollAt::Ingress => None,
+                PollAt::Time(instant) => Some(instant),
+                PollAt::Now => Some(Instant::from_millis(0)),
+            }
+        };
+        // A socket the set neither lists nor has a timer for waits on
+        // ingress, so those two say when the whole set is next due.
+        #[cfg(feature = "iface-egress-due")]
         #[allow(unused_mut)]
-        let mut res = sockets
-            .items()
-            .filter_map(|item| {
-                #[cfg(not(feature = "iface-egress-skip"))]
-                let socket_poll_at = item.socket.poll_at(&mut self.inner);
-                #[cfg(feature = "iface-egress-skip")]
-                let socket_poll_at = self.inner.item_poll_at(item);
-                match item.meta.poll_at(
-                    socket_poll_at,
-                    |ip_addr| self.inner.has_neighbor(&ip_addr),
-                    timestamp,
-                ) {
-                    PollAt::Ingress => None,
-                    PollAt::Time(instant) => Some(instant),
-                    PollAt::Now => Some(Instant::from_millis(0)),
-                }
-            })
-            .min();
+        let mut res = if listed_only {
+            sockets
+                .listed_items()
+                .filter_map(&mut socket_at)
+                .chain(sockets.first_timer())
+                .min()
+        } else {
+            sockets.items().filter_map(&mut socket_at).min()
+        };
+        #[cfg(not(feature = "iface-egress-due"))]
+        #[allow(unused_mut)]
+        let mut res = sockets.items().filter_map(&mut socket_at).min();
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
@@ -745,123 +778,163 @@ impl Interface {
     ) -> PollResult {
         let _caps = device.capabilities();
 
+        let mut result = PollResult::None;
+
+        // Visit only the sockets the set lists or has a timer for. A pass
+        // that cannot trust those (the first one, or the first after the
+        // addresses changed) visits every socket and files each anew.
+        #[cfg(feature = "iface-egress-due")]
+        if self.inner.egress_due && self.inner.egress_skip {
+            let all = sockets.due_epoch() != Some(self.inner.addr_epoch);
+            let order = sockets.take_due(self.inner.now, all);
+            sockets.set_due_epoch(Some(self.inner.addr_epoch));
+            let mut reached = 0;
+            for index in &order {
+                reached += 1;
+                let Some((item, filed)) = sockets.visit(*index) else {
+                    continue;
+                };
+                let exhausted = self.egress_item(device, item, &mut result);
+                let (again, timer) = self.inner.file(item);
+                sockets.leave(*index, filed, again, timer);
+                if exhausted {
+                    break;
+                }
+            }
+            let rest = reached..order.len();
+            sockets.visited(order, rest);
+            return result;
+        }
+        #[cfg(feature = "iface-egress-due")]
+        sockets.set_due_epoch(None);
+
+        for item in sockets.items_mut() {
+            if self.egress_item(device, item, &mut result) {
+                break;
+            }
+        }
+        result
+    }
+
+    /// Dispatch one socket if egress is permitted for it and it is due,
+    /// setting `changed` if it sent anything. Returns whether the device
+    /// had no room, which ends the pass.
+    fn egress_item(
+        &mut self,
+        device: &mut (impl Device + ?Sized),
+        item: &mut super::socket_set::Item<'_>,
+        changed: &mut PollResult,
+    ) -> bool {
         enum EgressError {
             Exhausted,
             Dispatch,
         }
 
-        let mut result = PollResult::None;
-        for item in sockets.items_mut() {
-            if !item
-                .meta
-                .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
-            {
-                continue;
-            }
-
-            #[cfg(feature = "iface-egress-skip")]
-            if self.inner.egress_not_due(item) {
-                continue;
-            }
-
-            let mut neighbor_addr = None;
-            let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
-                neighbor_addr = Some(response.ip_repr().dst_addr());
-                let t = device.transmit(inner.now).ok_or_else(|| {
-                    net_debug!("failed to transmit IP: device exhausted");
-                    EgressError::Exhausted
-                })?;
-
-                inner
-                    .dispatch_ip(t, meta, response, &mut self.fragmenter)
-                    .map_err(|_| EgressError::Dispatch)?;
-
-                result = PollResult::SocketStateChanged;
-
-                Ok(())
-            };
-
-            let result = match &mut item.socket {
-                #[cfg(feature = "socket-raw")]
-                Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Raw(raw)),
-                    )
-                }),
-                #[cfg(feature = "socket-icmp")]
-                Socket::Icmp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, response| match response {
-                        #[cfg(feature = "proto-ipv4")]
-                        (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
-                        ),
-                        #[cfg(feature = "proto-ipv6")]
-                        (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
-                        ),
-                        #[allow(unreachable_patterns)]
-                        _ => unreachable!(),
-                    })
-                }
-                #[cfg(feature = "socket-udp")]
-                Socket::Udp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
-                        respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
-                    })
-                }
-                #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, meta, (ip, tcp)| {
-                        respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp)))
-                    })
-                }
-                #[cfg(feature = "socket-dhcpv4")]
-                Socket::Dhcpv4(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
-                        respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
-                        )
-                    })
-                }
-                #[cfg(feature = "socket-dns")]
-                Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Udp(udp, dns)),
-                    )
-                }),
-            };
-
-            // Taken whether or not the emit succeeded: `poll_at` reads only
-            // the socket's state, which is what the next pass will see.
-            #[cfg(feature = "iface-egress-skip")]
-            self.inner.record_dispatched(item);
-
-            match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
-                Err(EgressError::Dispatch) => {
-                    // `NeighborCache` already takes care of rate limiting the neighbor discovery
-                    // requests from the socket. However, without an additional rate limiting
-                    // mechanism, we would spin on every socket that has yet to discover its
-                    // neighbor.
-                    item.meta.neighbor_missing(
-                        self.inner.now,
-                        neighbor_addr.expect("non-IP response packet"),
-                    );
-                }
-                Ok(()) => {}
-            }
+        if !item
+            .meta
+            .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
+        {
+            return false;
         }
-        result
+
+        #[cfg(feature = "iface-egress-skip")]
+        if self.inner.egress_not_due(item) {
+            return false;
+        }
+
+        let mut neighbor_addr = None;
+        let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
+            neighbor_addr = Some(response.ip_repr().dst_addr());
+            let t = device.transmit(inner.now).ok_or_else(|| {
+                net_debug!("failed to transmit IP: device exhausted");
+                EgressError::Exhausted
+            })?;
+
+            inner
+                .dispatch_ip(t, meta, response, &mut self.fragmenter)
+                .map_err(|_| EgressError::Dispatch)?;
+
+            *changed = PollResult::SocketStateChanged;
+
+            Ok(())
+        };
+
+        let result = match &mut item.socket {
+            #[cfg(feature = "socket-raw")]
+            Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
+                respond(
+                    inner,
+                    PacketMeta::default(),
+                    Packet::new(ip, IpPayload::Raw(raw)),
+                )
+            }),
+            #[cfg(feature = "socket-icmp")]
+            Socket::Icmp(socket) => {
+                socket.dispatch(&mut self.inner, |inner, response| match response {
+                    #[cfg(feature = "proto-ipv4")]
+                    (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => respond(
+                        inner,
+                        PacketMeta::default(),
+                        Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
+                    ),
+                    #[cfg(feature = "proto-ipv6")]
+                    (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => respond(
+                        inner,
+                        PacketMeta::default(),
+                        Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
+                    ),
+                    #[allow(unreachable_patterns)]
+                    _ => unreachable!(),
+                })
+            }
+            #[cfg(feature = "socket-udp")]
+            Socket::Udp(socket) => {
+                socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
+                    respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
+                })
+            }
+            #[cfg(feature = "socket-tcp")]
+            Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, meta, (ip, tcp)| {
+                respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp)))
+            }),
+            #[cfg(feature = "socket-dhcpv4")]
+            Socket::Dhcpv4(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
+                respond(
+                    inner,
+                    PacketMeta::default(),
+                    Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
+                )
+            }),
+            #[cfg(feature = "socket-dns")]
+            Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
+                respond(
+                    inner,
+                    PacketMeta::default(),
+                    Packet::new(ip, IpPayload::Udp(udp, dns)),
+                )
+            }),
+        };
+
+        // Taken whether or not the emit succeeded: `poll_at` reads only
+        // the socket's state, which is what the next pass will see.
+        #[cfg(feature = "iface-egress-skip")]
+        self.inner.record_dispatched(item);
+
+        match result {
+            Err(EgressError::Exhausted) => return true, // Device buffer full.
+            Err(EgressError::Dispatch) => {
+                // `NeighborCache` already takes care of rate limiting the neighbor discovery
+                // requests from the socket. However, without an additional rate limiting
+                // mechanism, we would spin on every socket that has yet to discover its
+                // neighbor.
+                item.meta.neighbor_missing(
+                    self.inner.now,
+                    neighbor_addr.expect("non-IP response packet"),
+                );
+            }
+            Ok(()) => {}
+        }
+        false
     }
 }
 
@@ -959,6 +1032,29 @@ impl InterfaceInner {
                 .unwrap_or(PollAt::Now)
         } else {
             item.socket.poll_at(self)
+        }
+    }
+
+    /// Whether egress and `poll_at` may go by the set's list and timers.
+    #[cfg(feature = "iface-egress-due")]
+    fn due_listed(&self, sockets: &SocketSet<'_>) -> bool {
+        self.egress_due && self.egress_skip && sockets.due_epoch() == Some(self.addr_epoch)
+    }
+
+    /// Where a socket goes after a visit: back on the list (the first
+    /// value), or under the time it next has something to send (the second).
+    /// A socket with neither waits for something to change it.
+    #[cfg(feature = "iface-egress-due")]
+    fn file(&self, item: &super::socket_set::Item<'_>) -> (bool, Option<Instant>) {
+        // A socket waiting for its neighbor is asked again every pass, as
+        // is one of a kind the skip does not cover.
+        if item.meta.waits_for_neighbor() || !skips(&item.socket) {
+            return (true, None);
+        }
+        match item.meta.cached_poll_at(self.addr_epoch) {
+            Some(PollAt::Ingress) => (false, None),
+            Some(PollAt::Time(at)) => (false, Some(at)),
+            Some(PollAt::Now) | None => (true, None),
         }
     }
 

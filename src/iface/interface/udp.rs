@@ -24,7 +24,7 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        #[cfg(feature = "socket-udp")]
+        #[cfg(all(feature = "socket-udp", not(feature = "iface-egress-due")))]
         for item in sockets.items_mut() {
             let Some(udp_socket) = UdpSocket::downcast_mut(&mut item.socket) else {
                 continue;
@@ -34,6 +34,24 @@ impl InterfaceInner {
                 item.meta.mark_dirty();
                 udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
                 return None;
+            }
+        }
+
+        // As above, but the set lists the socket as changed, which takes the
+        // set and not just the socket.
+        #[cfg(all(feature = "socket-udp", feature = "iface-egress-due"))]
+        {
+            let owner = sockets.items_mut().find_map(|item| {
+                let udp_socket = UdpSocket::downcast_mut(&mut item.socket)?;
+                udp_socket
+                    .accepts(self, &ip_repr, &udp_repr)
+                    .then_some(item.meta.handle)
+            });
+            if let Some(item) = owner.and_then(|handle| sockets.changed_item(handle)) {
+                if let Some(udp_socket) = UdpSocket::downcast_mut(&mut item.socket) {
+                    udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
+                    return None;
+                }
             }
         }
 
