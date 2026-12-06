@@ -468,7 +468,9 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     #[inline]
     pub fn clear_reserved(&mut self) {
         match self.msg_type() {
-            Message::RouterSolicit
+            Message::DstUnreachable
+            | Message::TimeExceeded
+            | Message::RouterSolicit
             | Message::NeighborSolicit
             | Message::NeighborAdvert
             | Message::Redirect => {
@@ -762,6 +764,7 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::DstUnreachable);
                 packet.set_msg_code(reason.into());
+                packet.clear_reserved();
 
                 emit_contained_packet(packet, header, data);
             }
@@ -781,6 +784,7 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::TimeExceeded);
                 packet.set_msg_code(reason.into());
+                packet.clear_reserved();
 
                 emit_contained_packet(packet, header, data);
             }
@@ -1002,6 +1006,44 @@ mod test {
             &ChecksumCapabilities::default(),
         );
         assert_eq!(&*packet.into_inner(), &PKT_TOO_BIG_BYTES[..]);
+    }
+
+    #[test]
+    fn test_error_emit_zeroes_the_reserved_word() {
+        let header = Ipv6Repr {
+            src_addr: MOCK_IP_ADDR_1,
+            dst_addr: MOCK_IP_ADDR_2,
+            next_header: IpProtocol::Udp,
+            hop_limit: 64,
+            payload_len: 8,
+        };
+        let data = [0x11; 8];
+        let reprs = [
+            Repr::DstUnreachable {
+                reason: DstUnreachable::PortUnreachable,
+                header,
+                data: &data,
+            },
+            Repr::TimeExceeded {
+                reason: TimeExceeded::HopLimitExceeded,
+                header,
+                data: &data,
+            },
+        ];
+        for repr in reprs {
+            // The buffer comes from a pool, with an earlier packet in it.
+            let mut bytes = vec![0xa5; repr.buffer_len()];
+            let mut packet = Packet::new_unchecked(&mut bytes);
+            repr.emit(
+                &MOCK_IP_ADDR_1,
+                &MOCK_IP_ADDR_2,
+                &mut packet,
+                &ChecksumCapabilities::default(),
+            );
+            assert_eq!(bytes[4..8], [0; 4]);
+            let packet = Packet::new_checked(&bytes[..]).unwrap();
+            assert!(packet.verify_checksum(&MOCK_IP_ADDR_1, &MOCK_IP_ADDR_2));
+        }
     }
 
     #[test]

@@ -301,6 +301,14 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
         data[field::TYPE] = value.into()
     }
 
+    /// Zero the unused word that follows the checksum of an error message,
+    /// so that nothing left in the buffer is sent in its place.
+    #[inline]
+    pub fn clear_unused(&mut self) {
+        let data = self.buffer.as_mut();
+        NetworkEndian::write_u32(&mut data[field::UNUSED], 0);
+    }
+
     /// Set the message code field.
     #[inline]
     pub fn set_msg_code(&mut self, value: u8) {
@@ -523,6 +531,7 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::DstUnreachable);
                 packet.set_msg_code(reason.into());
+                packet.clear_unused();
 
                 let mut ip_packet = Ipv4Packet::new_unchecked(packet.data_mut());
                 header.emit(&mut ip_packet, checksum_caps);
@@ -537,6 +546,7 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::TimeExceeded);
                 packet.set_msg_code(reason.into());
+                packet.clear_unused();
 
                 let mut ip_packet = Ipv4Packet::new_unchecked(packet.data_mut());
                 header.emit(&mut ip_packet, checksum_caps);
@@ -692,6 +702,43 @@ mod test {
         let mut packet = Packet::new_unchecked(&mut bytes);
         repr.emit(&mut packet, &ChecksumCapabilities::default());
         assert_eq!(&packet.into_inner()[..], &ECHO_PACKET_BYTES[..]);
+    }
+
+    #[test]
+    fn test_error_emit_zeroes_the_unused_word() {
+        use crate::wire::{IpProtocol, Ipv4Address};
+        let header = Ipv4Repr {
+            src_addr: Ipv4Address::new(192, 0, 2, 1),
+            dst_addr: Ipv4Address::new(192, 0, 2, 2),
+            next_header: IpProtocol::Udp,
+            payload_len: 8,
+            hop_limit: 64,
+        };
+        let data = [0x11; 8];
+        let reprs = [
+            Repr::DstUnreachable {
+                reason: DstUnreachable::PortUnreachable,
+                header,
+                data: &data,
+            },
+            Repr::TimeExceeded {
+                reason: TimeExceeded::TtlExpired,
+                header,
+                data: &data,
+            },
+        ];
+        for repr in reprs {
+            // The buffer comes from a pool, with an earlier packet in it.
+            let mut bytes = vec![0xa5; repr.buffer_len()];
+            let mut packet = Packet::new_unchecked(&mut bytes);
+            repr.emit(&mut packet, &ChecksumCapabilities::default());
+            assert_eq!(bytes[4..8], [0; 4]);
+            let packet = Packet::new_checked(&bytes[..]).unwrap();
+            assert_eq!(
+                Repr::parse(&packet, &ChecksumCapabilities::default()),
+                Ok(repr)
+            );
+        }
     }
 
     #[test]
