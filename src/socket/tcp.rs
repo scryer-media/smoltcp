@@ -222,6 +222,8 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    /// Lower bound of the computed RTO, in milliseconds.
+    min_rto: u32,
 }
 
 impl Default for RttEstimator {
@@ -234,6 +236,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            min_rto: RTTE_MIN_RTO,
         }
     }
 }
@@ -263,7 +266,12 @@ impl RttEstimator {
 
         // RFC 6298 (2.2), (2.3)
         let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
+        self.rto = if self.min_rto == RTTE_MIN_RTO {
+            (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO)
+        } else {
+            // a lowered bound floors the variance margin, not the sum
+            (self.srtt + margin.max(self.min_rto)).min(RTTE_MAX_RTO)
+        };
 
         self.rto_count = 0;
 
@@ -865,6 +873,25 @@ impl<'a> Socket<'a> {
         self.ack_delay = duration
     }
 
+    /// Return the lower bound of the retransmission timeout.
+    pub fn min_rto(&self) -> Duration {
+        Duration::from_millis(self.rtte.min_rto as u64)
+    }
+
+    /// Set the lower bound of the retransmission timeout computed from
+    /// round-trip samples. The initial timeout, before any sample, stays
+    /// 1 second.
+    ///
+    /// A bound below 1 second floors the variance term instead of the
+    /// whole timeout: RTO = SRTT + max(4 * RTTVAR, bound), so a long path
+    /// keeps a margin above its round trip.
+    ///
+    /// By default, the bound is 1 second (RFC 6298 (2.4)). It is clamped to
+    /// between 1 ms and 60 seconds.
+    pub fn set_min_rto(&mut self, min_rto: Duration) {
+        self.rtte.min_rto = min_rto.total_millis().clamp(1, RTTE_MAX_RTO as u64) as u32;
+    }
+
     /// Return the immediate-ACK threshold, in full-sized segments.
     ///
     /// See also the [set_ack_threshold](#method.set_ack_threshold) method.
@@ -985,7 +1012,10 @@ impl<'a> Socket<'a> {
 
         self.state = State::Closed;
         self.timer = Timer::new();
-        self.rtte = RttEstimator::default();
+        self.rtte = RttEstimator {
+            min_rto: self.rtte.min_rto,
+            ..RttEstimator::default()
+        };
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -9719,6 +9749,28 @@ mod test {
             r.sample(2000);
             assert_eq!(r.retransmission_timeout(), Duration::from_millis(rto));
         }
+    }
+
+    #[test]
+    fn test_min_rto() {
+        let mut s = socket_established();
+        assert_eq!(s.min_rto(), Duration::from_millis(1000));
+        s.set_min_rto(Duration::from_millis(200));
+        assert_eq!(s.min_rto(), Duration::from_millis(200));
+        // the initial timeout is unchanged until a sample is taken
+        assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(1000));
+        for _ in 0..32 {
+            s.rtte.sample(20);
+        }
+        assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(220));
+        s.rtte.sample(400);
+        assert!(s.rtte.retransmission_timeout() > Duration::from_millis(400));
+        // the bound survives a reset
+        s.reset();
+        assert_eq!(s.min_rto(), Duration::from_millis(200));
+        assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(1000));
+        s.set_min_rto(Duration::from_millis(0));
+        assert_eq!(s.min_rto(), Duration::from_millis(1));
     }
 
     #[test]
