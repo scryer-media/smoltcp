@@ -1937,6 +1937,19 @@ impl<'a> Socket<'a> {
                 };
 
                 if segment_in_window {
+                    // A reset is acted on only at the exact next expected
+                    // sequence number. Anywhere else in the window it is
+                    // answered with a challenge ACK, which a far side that
+                    // did reset answers with a reset at that number (RFC
+                    // 5961, 3.2). A sender guessing blind must then hit one
+                    // number rather than any in the window.
+                    if repr.control == TcpControl::Rst && segment_start != window_start {
+                        net_debug!(
+                            "in-window RST off the expected sequence number, will send a challenge ACK"
+                        );
+                        return self.challenge_ack_reply(cx, ip_repr, repr);
+                    }
+
                     let overlap_start = window_start.max(segment_start);
                     let overlap_end = window_end.min(segment_end);
 
@@ -2425,6 +2438,10 @@ impl<'a> Socket<'a> {
                 payload_len,
                 payload_offset
             );
+            // The octets were refused, so the pages reserved for them above
+            // go back, save those under data the assembler already holds.
+            #[cfg(feature = "socket-tcp-paged")]
+            self.rx_buffer.release(self.assembler.extent());
             return None;
         };
 
@@ -9657,11 +9674,28 @@ mod test {
             (0, ())
         })
         .unwrap();
+        // A reset past the hole is not at the next expected octet: it is
+        // challenged, and the reset that answers the challenge closes.
         send!(
             s,
             TcpRepr {
                 control: TcpControl::Rst,
                 seq_number: REMOTE_SEQ + 1 + 9,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 64,
+                ..RECV_TEMPL
+            })
+        );
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1 + 3,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
             }
@@ -9727,11 +9761,28 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+        // A reset past the hole is not at the next expected octet: it is
+        // challenged, and the reset that answers the challenge closes.
         send!(
             s,
             TcpRepr {
                 control: TcpControl::Rst,
                 seq_number: REMOTE_SEQ + 1 + 9,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            })
+        );
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1 + 3,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
             }
@@ -9742,6 +9793,75 @@ mod test {
         })
         .unwrap();
         assert_eq!(s.recv(|_| (0, ())), Err(RecvError::InvalidState));
+    }
+
+    #[test]
+    fn test_rst_in_window_off_the_expected_sequence_is_challenged() {
+        let mut s = socket_established();
+        let reset = |offset: usize| TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ + 1 + offset,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        };
+        let challenge = TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            window_len: 64,
+            ..RECV_TEMPL
+        };
+
+        // Anywhere in the window but its first octet: challenged, not obeyed.
+        send!(s, time 0, reset(1), Some(challenge));
+        assert_eq!(s.state, State::Established);
+        // Challenges are rate limited; a flood of guesses gets no more.
+        send!(s, time 10, reset(63));
+        assert_eq!(s.state, State::Established);
+        send!(s, time 1000, reset(40), Some(challenge));
+        assert_eq!(s.state, State::Established);
+
+        // At the next expected octet, the reset closes the connection.
+        send!(s, time 1001, reset(0));
+        assert_eq!(s.state, State::Closed);
+    }
+
+    #[cfg(feature = "socket-tcp-paged")]
+    #[test]
+    fn test_octets_the_assembler_refuses_keep_no_page() {
+        use crate::config::ASSEMBLER_MAX_SEGMENT_COUNT;
+        let pool = crate::storage::PagePool::new(16, 0);
+        let mut s = socket_established_with_buffer_sizes(64, 1024);
+        s.socket.rx_buffer = SocketBuffer::with_reserve(1024, &pool, 0);
+        s.remote_last_win = s.scaled_window();
+        let data = |offset: usize| TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + offset,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload: &b"x"[..],
+            ..SEND_TEMPL
+        };
+
+        // Single octets with a gap before each, until the assembler can
+        // track no more of them.
+        let mut held = 0;
+        let mut offset = 1;
+        loop {
+            let _ = send(&mut s, Instant::from_millis(0), &data(offset));
+            let extent = s.assembler.extent();
+            if extent == held {
+                break;
+            }
+            held = extent;
+            offset += 2;
+            assert!(offset < 4 * ASSEMBLER_MAX_SEGMENT_COUNT, "never refused");
+        }
+        let memory = s.recv_buffer_memory();
+
+        // One more, in a page nothing else is in: refused, and its page with it.
+        let far = 1024 - 8;
+        assert!(far > offset + 16);
+        let _ = send(&mut s, Instant::from_millis(0), &data(far));
+        assert_eq!(s.assembler.extent(), held, "refused");
+        assert_eq!(s.recv_buffer_memory(), memory);
     }
 
     // =========================================================================================//
