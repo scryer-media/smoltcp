@@ -78,7 +78,11 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
+        // Bytes acknowledged, not ACKs, drive growth (RFC 3465, RFC 9438 section 4.3):
+        // with delayed ACKs one ACK covers two segments. Slow start counts at
+        // most 2 * SMSS per ACK (RFC 3465 L = 2).
+        let segment = len;
+        let ss_segment = len.min(2 * self.mss);
 
         self.absorb_idle(now);
 
@@ -107,7 +111,7 @@ impl Controller for Cubic {
             // Slow start: increase `cwnd` by 1 MSS per ACK.
             self.cwnd = self
                 .cwnd
-                .saturating_add(segment)
+                .saturating_add(ss_segment)
                 .min(self.rwnd)
                 .max(self.mss);
             return;
@@ -480,13 +484,13 @@ mod test {
         assert_eq!(cubic.recovery_start, None);
         assert_eq!(cubic.w_max, w_max_before_rto);
 
-        // slow start grows by at most the MSS per ack
+        // slow start counts the ACKed bytes, at most 2 * MSS per ack (RFC 3465)
         let initial_cwnd = cubic.window();
-        for i in 0..10 {
+        for i in 0..5 {
             let initial_cwnd = cubic.window();
             let now = Instant::from_millis(i);
-            ack(&mut cubic, MSS * 2, now);
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            ack(&mut cubic, MSS * 3, now);
+            assert_eq!(cubic.window(), initial_cwnd + MSS * 2);
         }
         assert_eq!(cubic.window(), initial_cwnd + MSS * 10);
 
