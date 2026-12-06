@@ -43,6 +43,13 @@ pub(crate) struct Meta {
     /// The interface's address epoch when `next` was taken.
     #[cfg(feature = "iface-egress-skip")]
     epoch: u64,
+    /// The four-tuple the TCP lookup last recorded for this socket.
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub(crate) lookup_key: Option<super::socket_set::TcpKey>,
+    /// The application reached this socket mutably since the lookup last
+    /// checked it.
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub(crate) touched: bool,
 }
 
 impl Meta {
@@ -154,6 +161,10 @@ mod tests {
             next: None,
             #[cfg(feature = "iface-egress-skip")]
             epoch: 0,
+            #[cfg(feature = "iface-tcp-lookup")]
+            lookup_key: None,
+            #[cfg(feature = "iface-tcp-lookup")]
+            touched: false,
         }
     }
 

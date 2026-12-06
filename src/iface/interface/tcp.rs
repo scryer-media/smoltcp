@@ -29,6 +29,7 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
+        #[cfg(not(feature = "iface-tcp-lookup"))]
         for item in sockets.items_mut() {
             let Some(tcp_socket) = Socket::downcast_mut(&mut item.socket) else {
                 continue;
@@ -40,6 +41,21 @@ impl InterfaceInner {
                     .process(self, &ip_repr, &tcp_repr)
                     .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
             }
+        }
+
+        #[cfg(feature = "iface-tcp-lookup")]
+        if let Some((handle, record)) = self.tcp_owner(sockets, &ip_repr, &tcp_repr) {
+            let key = segment_key(&ip_repr, &tcp_repr);
+            let item = sockets.item_mut(handle)?;
+            #[cfg(feature = "iface-egress-skip")]
+            item.meta.mark_dirty();
+            let tcp_socket = Socket::downcast_mut(&mut item.socket)?;
+            let reply = tcp_socket.process(self, &ip_repr, &tcp_repr);
+            // A listener that took a SYN now holds the tuple.
+            if record && crate::iface::socket_set::tcp_key(&item.socket) == Some(key) {
+                sockets.tcp_lookup_record(handle, key);
+            }
+            return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
 
         if tcp_repr.control == TcpControl::Rst
@@ -57,4 +73,72 @@ impl InterfaceInner {
             Some(Packet::new(ip, IpPayload::Tcp(tcp)))
         }
     }
+
+    /// The socket a segment goes to, and whether to record it in the lookup.
+    ///
+    /// A socket holding the segment's four-tuple wins over a listener; among
+    /// several of either kind the first in slot order wins. The lookup names
+    /// the first holder, so a socket it names that still holds the tuple is
+    /// the answer; otherwise one pass over the set finds it.
+    #[cfg(feature = "iface-tcp-lookup")]
+    fn tcp_owner(
+        &mut self,
+        sockets: &mut SocketSet,
+        ip_repr: &IpRepr,
+        tcp_repr: &TcpRepr,
+    ) -> Option<(crate::iface::SocketHandle, bool)> {
+        if !sockets.tcp_lookup_enabled() {
+            return sockets.items_mut().find_map(|item| {
+                let tcp_socket = Socket::downcast_mut(&mut item.socket)?;
+                tcp_socket
+                    .accepts(self, ip_repr, tcp_repr)
+                    .then_some((item.meta.handle, false))
+            });
+        }
+        let key = segment_key(ip_repr, tcp_repr);
+        sockets.tcp_lookup_sync();
+        if let Some(handle) = sockets.tcp_lookup_get(&key) {
+            if let Some(item) = sockets.item_mut(handle) {
+                if crate::iface::socket_set::tcp_key(&item.socket) == Some(key) {
+                    if let Some(tcp_socket) = Socket::downcast_mut(&mut item.socket) {
+                        if tcp_socket.accepts(self, ip_repr, tcp_repr) {
+                            return Some((handle, false));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut listener = None;
+        let mut holder = None;
+        for item in sockets.items_mut() {
+            let Some(tcp_socket) = Socket::downcast_mut(&mut item.socket) else {
+                continue;
+            };
+            if !tcp_socket.accepts(self, ip_repr, tcp_repr) {
+                continue;
+            }
+            if tcp_socket.remote_endpoint().is_some() {
+                holder = Some(item.meta.handle);
+                break;
+            }
+            if listener.is_none() {
+                listener = Some(item.meta.handle);
+            }
+        }
+        if let Some(handle) = holder {
+            sockets.tcp_lookup_record(handle, key);
+            return Some((handle, false));
+        }
+        listener.map(|handle| (handle, true))
+    }
+}
+
+/// The four-tuple of a segment as its receiver holds it: local, then remote.
+#[cfg(feature = "iface-tcp-lookup")]
+fn segment_key(ip_repr: &IpRepr, tcp_repr: &TcpRepr) -> crate::iface::socket_set::TcpKey {
+    (
+        IpEndpoint::new(ip_repr.dst_addr(), tcp_repr.dst_port),
+        IpEndpoint::new(ip_repr.src_addr(), tcp_repr.src_port),
+    )
 }

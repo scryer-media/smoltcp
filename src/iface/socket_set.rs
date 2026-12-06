@@ -43,6 +43,29 @@ impl fmt::Display for SocketHandle {
 #[derive(Debug)]
 pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
+    #[cfg(feature = "iface-tcp-lookup")]
+    lookup: TcpLookup,
+}
+
+/// A TCP four-tuple: the local endpoint, then the remote one.
+#[cfg(feature = "iface-tcp-lookup")]
+pub(crate) type TcpKey = (crate::wire::IpEndpoint, crate::wire::IpEndpoint);
+
+/// Where TCP ingress last found the socket holding a four-tuple.
+///
+/// An entry is a hint, never an answer: ingress delivers through it only to a
+/// socket that still holds the tuple, and otherwise scans the set. It holds at
+/// most one entry per socket (the one named by the socket's `lookup_key`),
+/// and an entry names a socket that no live socket holding the same tuple
+/// precedes in slot order.
+#[cfg(feature = "iface-tcp-lookup")]
+#[derive(Debug, Default)]
+struct TcpLookup {
+    map: alloc::collections::BTreeMap<TcpKey, SocketHandle>,
+    /// Sockets the application reached mutably since ingress last looked.
+    touched: alloc::vec::Vec<SocketHandle>,
+    /// Ingress scans as upstream does: the first socket that accepts.
+    off: bool,
 }
 
 impl<'a> SocketSet<'a> {
@@ -52,7 +75,11 @@ impl<'a> SocketSet<'a> {
         SocketsT: Into<ManagedSlice<'a, SocketStorage<'a>>>,
     {
         let sockets = sockets.into();
-        SocketSet { sockets }
+        SocketSet {
+            sockets,
+            #[cfg(feature = "iface-tcp-lookup")]
+            lookup: TcpLookup::default(),
+        }
     }
 
     /// Add a socket to the set, and return its handle.
@@ -114,6 +141,8 @@ impl<'a> SocketSet<'a> {
             Some(item) => {
                 #[cfg(feature = "iface-egress-skip")]
                 item.meta.mark_dirty();
+                #[cfg(feature = "iface-tcp-lookup")]
+                touch(&mut self.lookup.touched, item);
                 T::downcast_mut(&mut item.socket)
                     .expect("handle refers to a socket of a wrong type")
             }
@@ -128,7 +157,13 @@ impl<'a> SocketSet<'a> {
     pub fn remove(&mut self, handle: SocketHandle) -> Socket<'a> {
         net_trace!("[{}]: removing", handle.0);
         match self.sockets[handle.0].inner.take() {
-            Some(item) => item.socket,
+            Some(item) => {
+                #[cfg(feature = "iface-tcp-lookup")]
+                if let Some(key) = item.meta.lookup_key {
+                    self.lookup.forget(key, handle);
+                }
+                item.socket
+            }
             None => panic!("handle does not refer to a valid socket"),
         }
     }
@@ -140,11 +175,18 @@ impl<'a> SocketSet<'a> {
 
     /// Get a mutable iterator to the inner sockets.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (SocketHandle, &mut Socket<'a>)> {
-        self.items_mut().map(|i| {
-            #[cfg(feature = "iface-egress-skip")]
-            i.meta.mark_dirty();
-            (i.meta.handle, &mut i.socket)
-        })
+        #[cfg(feature = "iface-tcp-lookup")]
+        let touched = &mut self.lookup.touched;
+        self.sockets
+            .iter_mut()
+            .filter_map(|x| x.inner.as_mut())
+            .map(move |i| {
+                #[cfg(feature = "iface-egress-skip")]
+                i.meta.mark_dirty();
+                #[cfg(feature = "iface-tcp-lookup")]
+                touch(touched, i);
+                (i.meta.handle, &mut i.socket)
+            })
     }
 
     /// Iterate every socket in this set.
@@ -159,4 +201,108 @@ impl<'a> SocketSet<'a> {
     pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut Item<'a>> + '_ {
         self.sockets.iter_mut().filter_map(|x| x.inner.as_mut())
     }
+
+    /// Turn the TCP ingress lookup on (the default) or off. Off, ingress
+    /// gives a segment to the first socket in slot order that accepts it, as
+    /// upstream does. Turning it off forgets every entry.
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub fn set_tcp_lookup(&mut self, enabled: bool) {
+        self.lookup.off = !enabled;
+        if !enabled {
+            self.lookup.map.clear();
+        }
+    }
+
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub(crate) fn tcp_lookup_enabled(&self) -> bool {
+        !self.lookup.off
+    }
+
+    /// The socket in a slot, if the slot holds one. Like `items_mut`, it
+    /// does not mark the socket as changed.
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub(crate) fn item_mut(&mut self, handle: SocketHandle) -> Option<&mut Item<'a>> {
+        self.sockets.get_mut(handle.0)?.inner.as_mut()
+    }
+
+    /// Drop the lookup entries that a socket the application changed may
+    /// have made wrong.
+    ///
+    /// Only the application can give a socket a tuple that another socket
+    /// already holds (by connecting it). Such a socket may precede the one
+    /// an entry names, so the entry for its tuple goes, and the next segment
+    /// for that tuple scans the set.
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub(crate) fn tcp_lookup_sync(&mut self) {
+        let lookup = &mut self.lookup;
+        for handle in lookup.touched.drain(..) {
+            let Some(item) = self
+                .sockets
+                .get_mut(handle.0)
+                .and_then(|x| x.inner.as_mut())
+            else {
+                continue;
+            };
+            item.meta.touched = false;
+            let Some(key) = tcp_key(&item.socket) else {
+                continue;
+            };
+            if lookup.map.get(&key).is_some_and(|named| *named != handle) {
+                lookup.map.remove(&key);
+            }
+        }
+    }
+
+    /// The socket the lookup names for a four-tuple.
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub(crate) fn tcp_lookup_get(&self, key: &TcpKey) -> Option<SocketHandle> {
+        self.lookup.map.get(key).copied()
+    }
+
+    /// Name a socket as the holder of a four-tuple, dropping the entry it
+    /// held before.
+    #[cfg(feature = "iface-tcp-lookup")]
+    pub(crate) fn tcp_lookup_record(&mut self, handle: SocketHandle, key: TcpKey) {
+        let Some(item) = self
+            .sockets
+            .get_mut(handle.0)
+            .and_then(|x| x.inner.as_mut())
+        else {
+            return;
+        };
+        if let Some(old) = item.meta.lookup_key.replace(key) {
+            if old != key {
+                self.lookup.forget(old, handle);
+            }
+        }
+        self.lookup.map.insert(key, handle);
+    }
+}
+
+#[cfg(feature = "iface-tcp-lookup")]
+impl TcpLookup {
+    /// Drop the entry for a tuple if it names this socket.
+    fn forget(&mut self, key: TcpKey, handle: SocketHandle) {
+        if self.map.get(&key) == Some(&handle) {
+            self.map.remove(&key);
+        }
+    }
+}
+
+/// Note that the application reached a socket mutably.
+#[cfg(feature = "iface-tcp-lookup")]
+fn touch(touched: &mut alloc::vec::Vec<SocketHandle>, item: &mut Item) {
+    if !item.meta.touched {
+        item.meta.touched = true;
+        touched.push(item.meta.handle);
+    }
+}
+
+/// The four-tuple a TCP socket holds, if it is a TCP socket holding one.
+#[cfg(feature = "iface-tcp-lookup")]
+pub(crate) fn tcp_key(socket: &Socket) -> Option<TcpKey> {
+    let Socket::Tcp(socket) = socket else {
+        return None;
+    };
+    Some((socket.local_endpoint()?, socket.remote_endpoint()?))
 }
