@@ -1539,6 +1539,20 @@ impl<'a> Socket<'a> {
         self.rx_buffer.len()
     }
 
+    /// Bytes of page memory the receive buffer holds now. Pages are counted
+    /// whole, including pages that hold only out-of-order data.
+    #[cfg(feature = "socket-tcp-paged")]
+    pub fn recv_buffer_memory(&self) -> usize {
+        self.rx_buffer.pages_held() * self.rx_buffer.page_size()
+    }
+
+    /// Bytes of memory the send buffer holds now: its pages, counted whole,
+    /// plus the copy kept of a segment that crosses a page boundary.
+    #[cfg(feature = "socket-tcp-paged")]
+    pub fn send_buffer_memory(&self) -> usize {
+        self.tx_buffer.pages_held() * self.tx_buffer.page_size() + self.tx_segment.capacity()
+    }
+
     fn set_state(&mut self, state: State) {
         if self.state != state {
             tcp_trace!("state={}=>{}", self.state, state);
@@ -4672,6 +4686,56 @@ mod test {
     // =========================================================================================//
     // Tests for the ESTABLISHED state.
     // =========================================================================================//
+
+    #[test]
+    #[cfg(feature = "socket-tcp-paged")]
+    fn test_buffer_memory() {
+        let page = crate::storage::DEFAULT_PAGE_SIZE;
+        let mut s = socket_established_with_buffer_sizes(3 * page, 3 * page);
+        assert_eq!((s.recv_buffer_memory(), s.send_buffer_memory()), (0, 0));
+
+        // queued send data holds its page until it is acknowledged
+        s.send_slice(b"abcdef").unwrap();
+        assert_eq!(s.send_buffer_memory(), page);
+        recv!(s, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            window_len: (3 * page) as u16,
+            ..RECV_TEMPL
+        }]);
+        send!(s, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.send_buffer_memory(), 0);
+
+        // out-of-order data holds the page it lands in
+        let _ = send(&mut s, Instant::from_millis(0), &TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + page + 10,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            payload: &b"ghijkl"[..],
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.recv_queue(), 0);
+        assert_eq!(s.recv_buffer_memory(), page);
+
+        // in-order data takes a second page; the pages up to the out-of-order
+        // data stay after it is read, and go back once the socket is reset
+        let _ = send(&mut s, Instant::from_millis(0), &TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            payload: &b"abcdef"[..],
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.recv_buffer_memory(), 2 * page);
+        let mut buf = [0; 6];
+        assert_eq!(s.recv_slice(&mut buf), Ok(6));
+        assert_eq!(s.recv_buffer_memory(), 2 * page);
+        s.reset();
+        assert_eq!((s.recv_buffer_memory(), s.send_buffer_memory()), (0, 0));
+    }
 
     #[test]
     fn test_established_recv() {
