@@ -372,7 +372,7 @@ impl<'a> Socket<'a> {
                 .servers
                 .iter()
                 .any(|server| *server == ip_repr.src_addr()))
-            || (udp_repr.src_port == MDNS_DNS_PORT)
+            || (cfg!(feature = "socket-mdns") && udp_repr.src_port == MDNS_DNS_PORT)
     }
 
     pub(crate) fn process(
@@ -415,6 +415,14 @@ impl<'a> Socket<'a> {
             return;
         }
 
+        // An answer counts only from where its query went: a configured
+        // server for a unicast query, the multicast port for a multicast one.
+        let from_server = udp_repr.src_port == DNS_PORT
+            && self
+                .servers
+                .iter()
+                .any(|server| *server == ip_repr.src_addr());
+
         // Find pending query
         for q in self.queries.iter_mut().flatten() {
             if let State::Pending(pq) = &mut q.state {
@@ -422,9 +430,13 @@ impl<'a> Socket<'a> {
                     continue;
                 }
 
-                if p.rcode() == Rcode::NXDomain {
-                    net_trace!("rcode NXDomain");
-                    q.set_state(State::Failure);
+                let from_asked = match pq.mdns {
+                    MulticastDns::Disabled => from_server,
+                    #[cfg(feature = "socket-mdns")]
+                    MulticastDns::Enabled => udp_repr.src_port == MDNS_DNS_PORT,
+                };
+                if !from_asked {
+                    net_trace!("answer from a source the query was not sent to");
                     continue;
                 }
 
@@ -452,6 +464,14 @@ impl<'a> Socket<'a> {
                         net_trace!("dns question name malformed");
                         return;
                     }
+                }
+
+                // Only now, with the question shown to be this query's, may a
+                // negative answer fail it.
+                if p.rcode() == Rcode::NXDomain {
+                    net_trace!("rcode NXDomain");
+                    q.set_state(State::Failure);
+                    continue;
                 }
 
                 let mut addresses = Vec::new();
@@ -708,4 +728,145 @@ fn copy_name<'a, const N: usize>(
     dest.push(0).map_err(|_| wire::Error)?;
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "medium-ip", feature = "proto-ipv4"))]
+mod test {
+    use super::*;
+    use crate::wire::{IpProtocol, Ipv4Address, Ipv4Repr};
+    use std::vec::Vec as StdVec;
+
+    const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 53);
+    const STRANGER: Ipv4Address = Ipv4Address::new(10, 0, 0, 99);
+    const NAME: &[u8] = b"\x07example\x03com\x00";
+    const OTHER_NAME: &[u8] = b"\x05other\x03com\x00";
+
+    struct Asked {
+        socket: Socket<'static>,
+        cx: Context,
+        handle: QueryHandle,
+        port: u16,
+        txid: u16,
+    }
+
+    fn asked() -> Asked {
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut cx = iface.inner;
+        let mut socket = Socket::new(&[SERVER.into()], std::vec![]);
+        let handle = socket
+            .start_query_raw(&mut cx, NAME, Type::A, MulticastDns::Disabled)
+            .unwrap();
+        let Some(DnsQuery {
+            state: State::Pending(pending),
+            ..
+        }) = &socket.queries[handle.0]
+        else {
+            panic!("the query is pending");
+        };
+        let (port, txid) = (pending.port, pending.txid);
+        Asked {
+            socket,
+            cx,
+            handle,
+            port,
+            txid,
+        }
+    }
+
+    /// A response to a question for `name`: one address, or NXDOMAIN.
+    fn response(txid: u16, name: &[u8], address: Option<[u8; 4]>) -> StdVec<u8> {
+        let mut bytes = StdVec::new();
+        bytes.extend_from_slice(&txid.to_be_bytes());
+        bytes.extend_from_slice(if address.is_some() {
+            &[0x81, 0x80]
+        } else {
+            &[0x81, 0x83]
+        });
+        bytes.extend_from_slice(&[0, 1, 0, address.is_some() as u8, 0, 0, 0, 0]);
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(&[0, 1, 0, 1]);
+        if let Some(address) = address {
+            bytes.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            bytes.extend_from_slice(&address);
+        }
+        bytes
+    }
+
+    impl Asked {
+        fn receive(&mut self, from: Ipv4Address, from_port: u16, payload: &[u8]) {
+            let ip_repr = IpRepr::Ipv4(Ipv4Repr {
+                src_addr: from,
+                dst_addr: Ipv4Address::new(10, 0, 0, 1),
+                next_header: IpProtocol::Udp,
+                payload_len: 8 + payload.len(),
+                hop_limit: 64,
+            });
+            let udp_repr = UdpRepr {
+                src_port: from_port,
+                dst_port: self.port,
+            };
+            // As the interface does: only what the socket accepts reaches it.
+            if self.socket.accepts(&ip_repr, &udp_repr) {
+                self.socket
+                    .process(&mut self.cx, &ip_repr, &udp_repr, payload);
+            }
+        }
+
+        fn pending(&mut self) -> bool {
+            matches!(
+                self.socket.get_query_result(self.handle),
+                Err(GetQueryResultError::Pending)
+            )
+        }
+    }
+
+    #[test]
+    fn an_answer_counts_only_from_a_server_the_query_went_to() {
+        let mut asked = asked();
+        let answer = response(asked.txid, NAME, Some([192, 0, 2, 1]));
+        asked.receive(STRANGER, DNS_PORT, &answer);
+        assert!(asked.pending(), "not a configured server");
+        asked.receive(STRANGER, MDNS_DNS_PORT, &answer);
+        assert!(asked.pending(), "the multicast port, for a unicast query");
+        asked.receive(SERVER, MDNS_DNS_PORT, &answer);
+        assert!(asked.pending(), "the server, from another port");
+
+        asked.receive(SERVER, DNS_PORT, &answer);
+        let addresses = asked.socket.get_query_result(asked.handle).unwrap();
+        assert_eq!(&addresses[..], [Ipv4Address::new(192, 0, 2, 1).into()]);
+    }
+
+    #[cfg(not(feature = "socket-mdns"))]
+    #[test]
+    fn the_multicast_port_is_not_accepted_without_multicast_queries() {
+        let asked = asked();
+        let ip_repr = IpRepr::Ipv4(Ipv4Repr {
+            src_addr: STRANGER,
+            dst_addr: Ipv4Address::new(10, 0, 0, 1),
+            next_header: IpProtocol::Udp,
+            payload_len: 8,
+            hop_limit: 64,
+        });
+        let from = |src_port| UdpRepr {
+            src_port,
+            dst_port: asked.port,
+        };
+        assert!(!asked.socket.accepts(&ip_repr, &from(MDNS_DNS_PORT)));
+        assert!(!asked.socket.accepts(&ip_repr, &from(DNS_PORT)));
+    }
+
+    #[test]
+    fn a_negative_answer_fails_only_the_question_it_is_for() {
+        let mut asked = asked();
+        let other = response(asked.txid, OTHER_NAME, None);
+        asked.receive(SERVER, DNS_PORT, &other);
+        assert!(asked.pending(), "a negative answer to another question");
+
+        let ours = response(asked.txid, NAME, None);
+        asked.receive(SERVER, DNS_PORT, &ours);
+        assert_eq!(
+            asked.socket.get_query_result(asked.handle),
+            Err(GetQueryResultError::Failed)
+        );
+    }
 }

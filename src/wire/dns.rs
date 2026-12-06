@@ -164,30 +164,38 @@ impl<T: AsRef<[u8]>> Packet<T> {
     pub fn parse_name<'a>(&'a self, mut bytes: &'a [u8]) -> impl Iterator<Item = Result<&'a [u8]>> {
         let mut packet = self.buffer.as_ref();
 
+        // Once the name has ended, in its root label or in an error, the
+        // iterator yields nothing more: a caller that reads to the end must
+        // reach it.
+        let mut done = false;
+
         iter::from_fn(move || {
-            loop {
+            if done {
+                return None;
+            }
+            let item = loop {
                 if bytes.is_empty() {
-                    return Some(Err(Error));
+                    break Some(Err(Error));
                 }
                 match bytes[0] {
-                    0x00 => return None,
+                    0x00 => break None,
                     x if x & 0xC0 == 0x00 => {
                         let len = (x & 0x3F) as usize;
                         if bytes.len() < 1 + len {
-                            return Some(Err(Error));
+                            break Some(Err(Error));
                         }
                         let label = &bytes[1..1 + len];
                         bytes = &bytes[1 + len..];
-                        return Some(Ok(label));
+                        break Some(Ok(label));
                     }
                     x if x & 0xC0 == 0xC0 => {
                         if bytes.len() < 2 {
-                            return Some(Err(Error));
+                            break Some(Err(Error));
                         }
                         let y = bytes[1];
                         let ptr = ((x & 0x3F) as usize) << 8 | (y as usize);
                         if packet.len() <= ptr {
-                            return Some(Err(Error));
+                            break Some(Err(Error));
                         }
 
                         // RFC1035 says: "In this scheme, an entire domain name or a list of labels at
@@ -205,9 +213,11 @@ impl<T: AsRef<[u8]>> Packet<T> {
                         bytes = &packet[ptr..];
                         packet = &packet[..ptr];
                     }
-                    _ => return Some(Err(Error)),
+                    _ => break Some(Err(Error)),
                 }
-            }
+            };
+            done = !matches!(item, Some(Ok(_)));
+            item
         })
     }
 }
@@ -536,6 +546,22 @@ mod test {
                 additionals,
             })
         }
+    }
+
+    #[test]
+    fn test_parse_name_ends_after_an_error() {
+        // A label that says five octets and has two, then nothing.
+        let bytes = &[0x05, 0x61, 0x62];
+        let packet = Packet::new_unchecked(&bytes[..]);
+        let mut name = packet.parse_name(bytes);
+        assert_eq!(name.next(), Some(Err(Error)));
+        assert_eq!(name.next(), None);
+
+        // An unknown label kind after a good label.
+        let bytes = &[0x01, 0x61, 0x80];
+        let packet = Packet::new_unchecked(&bytes[..]);
+        let name: Vec<_> = packet.parse_name(bytes).collect();
+        assert_eq!(name, [Ok(&b"a"[..]), Err(Error)]);
     }
 
     #[test]
