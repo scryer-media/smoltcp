@@ -313,12 +313,21 @@ impl<'a> PagedRing<'a> {
         }
         let page_size = self.pool.page_size();
         let at = self.get_idx(self.length);
+        let mut pages = self.reserved.saturating_sub(self.held) + self.pool.shared_free();
+        // The octets next in line fill what is left of their page first. If
+        // that page is not held, it is the first of the pages still to be had.
         let in_page = if self.pages[at / page_size].is_some() {
+            self.run_from(at)
+        } else if pages > 0 {
+            pages -= 1;
             self.run_from(at)
         } else {
             0
         };
-        let pages = self.reserved.saturating_sub(self.held) + self.pool.shared_free();
+        // A last page shorter than the rest holds less than a whole page.
+        if self.capacity % page_size != 0 {
+            pages = pages.saturating_sub(1);
+        }
         cmp::min(
             window,
             in_page.saturating_add(pages.saturating_mul(page_size)),
@@ -1044,6 +1053,21 @@ mod test {
         drop(first);
         drop(second);
         assert_eq!((pool.pages_held(), pool.shared_pages_held()), (0, 0));
+    }
+
+    #[test]
+    fn a_window_starting_inside_a_page_counts_only_the_rest_of_it() {
+        let pool = PagePool::with_cap(16, 0, 1);
+        let mut ring = PagedRing::with_reserve(64, &pool, 1);
+        assert_eq!(ring.enqueue_slice(&[1; 6]), 6);
+        let mut read = [0; 6];
+        assert_eq!(ring.dequeue_slice(&mut read), 6);
+        ring.release(0);
+        assert_eq!(ring.pages_held(), 0);
+        // ten octets left in the first page, and one page more
+        assert_eq!(ring.storable_window(), 26);
+        assert!(ring.reserve_unallocated(0, 26));
+        assert!(!ring.reserve_unallocated(0, 27));
     }
 
     #[test]

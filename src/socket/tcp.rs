@@ -2370,8 +2370,9 @@ impl<'a> Socket<'a> {
 
         // On a capped pool the buffer may have no page for these octets. Data
         // held out of order gives way to the octets next in sequence; a
-        // segment that still cannot be held is dropped, as one lost on the
-        // way, and the far side sends it again.
+        // segment that still cannot be held is dropped and answered with an
+        // ACK of what was taken, as one that arrived out of order is, so the
+        // far side sends it again without waiting out its timer.
         #[cfg(feature = "socket-tcp-paged")]
         if !self
             .rx_buffer
@@ -2391,7 +2392,7 @@ impl<'a> Socket<'a> {
                     payload_len,
                     payload_offset
                 );
-                return None;
+                return Some(self.ack_reply(ip_repr, repr));
             }
         }
 
@@ -2626,6 +2627,17 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Return whether the receive window has opened far enough that the next
+    /// poll sends a window update.
+    ///
+    /// A reader that took octets out of the buffer may use this to decide
+    /// whether the interface needs polling. On a capped
+    /// [`PagePool`](crate::storage::PagePool) the window opens as pages come
+    /// free, whatever the capacity of the buffer.
+    pub fn window_update_due(&self) -> bool {
+        self.window_to_update()
+    }
+
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
@@ -2798,6 +2810,13 @@ impl<'a> Socket<'a> {
                 repr.seq_number = self.local_seq_no;
                 // window len must NOT be scaled in SYNs.
                 repr.window_len = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX);
+                // A buffer on a capped pool promises only what it can hold.
+                #[cfg(feature = "socket-tcp-paged")]
+                {
+                    repr.window_len = repr
+                        .window_len
+                        .min(u16::try_from(self.rx_buffer.storable_window()).unwrap_or(u16::MAX));
+                }
                 if self.state == State::SynSent {
                     repr.ack_number = None;
                     repr.window_scale = Some(self.remote_win_shift);
@@ -3046,6 +3065,15 @@ impl<'a> Socket<'a> {
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
+        // The window of a SYN is not scaled, and the last window is kept
+        // scaled: left as sent it would stand for a promise `remote_win_shift`
+        // bits larger, which a buffer on a capped pool would then keep.
+        #[cfg(feature = "socket-tcp-paged")]
+        if repr.control == TcpControl::Syn
+            && self.rx_buffer.storable_window() < self.rx_buffer.window()
+        {
+            self.remote_last_win = repr.window_len >> self.remote_win_shift;
+        }
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -4837,6 +4865,70 @@ mod test {
         assert_eq!(s.recv_slice(&mut buf), Ok(16));
         let _ = send(&mut s, Instant::from_millis(0), &data(16, b"abcdef"));
         assert_eq!(s.recv_queue(), 6);
+    }
+
+    #[cfg(feature = "socket-tcp-paged")]
+    #[test]
+    fn test_capped_pool_window_reopens_when_a_page_comes_free() {
+        let mut s = socket_established_on_capped_pool(1, 0);
+        // the far side was promised the one page
+        s.remote_last_win = 16;
+        let _ = send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[7; 16],
+                ..SEND_TEMPL
+            },
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 16),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        assert!(!s.window_update_due());
+
+        // the buffer is three quarters empty by capacity all along; it is
+        // the page coming free that opens the window
+        let mut buf = [0; 16];
+        assert_eq!(s.recv_slice(&mut buf), Ok(16));
+        assert!(s.window_update_due());
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 16),
+                window_len: 16,
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[cfg(feature = "socket-tcp-paged")]
+    #[test]
+    fn test_capped_pool_handshake_promises_what_can_be_held() {
+        let pool = crate::storage::PagePool::with_cap(16, 0, 1);
+        let mut s = socket_syn_sent();
+        s.socket.rx_buffer = SocketBuffer::with_reserve(64, &pool, 1);
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: None,
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(0),
+                sack_permitted: true,
+                window_len: 32,
+                ..RECV_TEMPL
+            }]
+        );
     }
 
     #[cfg(feature = "socket-tcp-paged")]
